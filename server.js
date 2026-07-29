@@ -74,7 +74,13 @@ const chatService = new ChatService({
     backendClient,
     getLastSongText: (fallback) => (donationAlertsService ? donationAlertsService.getLastSongText(fallback) : fallback),
 });
-const twitchService = new TwitchService({ config, chatService, discordClient });
+const telegramService = new TelegramService({ config, chatService });
+const twitchService = new TwitchService({
+    config,
+    chatService,
+    discordClient,
+    telegramService,
+});
 const broadcastService = new BroadcastService({
     config,
     twitchClient: twitchService.client,
@@ -92,7 +98,6 @@ const discordService = new DiscordService({
     discordClient,
 });
 const youtubeService = new YoutubeService({ config, youtubeClient, chatService });
-const telegramService = new TelegramService({ config, chatService });
 const configSyncService = new ConfigSyncService({ config });
 const controlService = new ControlService({ config });
 
@@ -103,9 +108,9 @@ const main = async () => {
     donationAlertsService.start();
     chatService.updateData();
     youtubeService.start();
+    telegramService.start();
     twitchService.start();
     discordService.start();
-    telegramService.start();
 };
 
 main().catch((error) => {

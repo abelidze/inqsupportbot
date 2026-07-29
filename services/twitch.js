@@ -4,8 +4,10 @@ import { ChatClient } from '@twurple/chat';
 import { EventSubHttpListener, ReverseProxyAdapter } from '@twurple/eventsub-http';
 import { NgrokAdapter } from '@twurple/eventsub-ngrok';
 
+const DEBUG_STREAM_COMMAND_PATTERN = /^!stream(?:\s+([a-z0-9_-]+))?\s*$/i;
+
 export class TwitchService {
-    constructor({ config, chatService, discordClient }) {
+    constructor({ config, chatService, discordClient, telegramService }) {
         this.config = config;
         this.chatService = chatService;
         this.api = new ApiClient({
@@ -38,6 +40,55 @@ export class TwitchService {
             channels: config.TWITCH.channels,
         });
         this.discordClient = discordClient;
+        this.telegramService = telegramService;
+
+        if (this.config.debug) {
+            this.chatService.registerCommand(
+                DEBUG_STREAM_COMMAND_PATTERN,
+                ({ match }) => this.simulateStreamOnline(match[1]),
+            );
+        }
+    }
+
+    async simulateStreamOnline(streamerName) {
+        if (!this.config.debug) {
+            throw new Error('Debug mode is disabled.');
+        }
+
+        const requestedName = String(streamerName || '').trim().toLowerCase();
+        if (!requestedName) {
+            return 'Usage: !stream <streamer_name>';
+        }
+
+        const configuredName = Object.keys(this.config.TWITCH.streamers).find(
+            (name) => name.toLowerCase() === requestedName,
+        );
+        if (!configuredName) {
+            return `Streamer "${requestedName}" is not configured.`;
+        }
+
+        const streamer = this.config.TWITCH.streamers[configuredName];
+        const results = await this.#sendStreamOnlineNotifications(
+            {
+                name: configuredName,
+                displayName: configuredName,
+            },
+            streamer.notification,
+        );
+        if (results.length === 0) {
+            return `No notification channels are configured for ${configuredName}.`;
+        }
+
+        const sent = results.filter((result) => result.sent).map((result) => result.channel);
+        const failed = results.filter((result) => !result.sent);
+        if (failed.length === 0) {
+            return `Simulated stream notification for ${configuredName}: ${sent.join(', ')}.`;
+        }
+
+        const errors = failed
+            .map((result) => `${result.channel}: ${result.error?.message || result.error}`)
+            .join('; ');
+        return `Simulation for ${configuredName} sent to ${sent.join(', ') || 'none'}; failed: ${errors}.`;
     }
 
     start() {
@@ -54,13 +105,7 @@ export class TwitchService {
 
                     this.events.onStreamOnline(user, async () => {
                         const streamer = this.config.TWITCH.streamers[user.name];
-                        if (this.discordClient && streamer?.notification?.discord) {
-                            const textChannel = await this.discordClient.channels.fetch(streamer.notification.discord);
-                            if (textChannel) {
-                                const message = this.config.TWITCH.defaultMessage;
-                                await textChannel.send(message.replace('{twitch}', `https://twitch.tv/${user.name}`));
-                            }
-                        }
+                        await this.#sendStreamOnlineNotifications(user, streamer?.notification);
                         console.log(`[Twitch] ${user.displayName} is LIVE`);
                     });
 
@@ -103,5 +148,90 @@ export class TwitchService {
 
         this.events.start();
         this.chat.connect();
+    }
+
+    async #sendStreamOnlineNotifications(user, notifications) {
+        if (!notifications) {
+            return [];
+        }
+
+        const deliveries = [];
+        if (notifications.discord) {
+            deliveries.push({
+                channel: 'Discord',
+                deliver: () => this.#sendDiscordNotification(user, notifications.discord),
+            });
+        }
+        if (notifications.telegram) {
+            deliveries.push({
+                channel: 'Telegram',
+                deliver: () => this.#sendTelegramNotification(user, notifications.telegram),
+            });
+        }
+
+        return Promise.all(
+            deliveries.map(({ channel, deliver }) => this.#deliverNotification(channel, deliver)),
+        );
+    }
+
+    async #deliverNotification(channel, deliver) {
+        try {
+            await deliver();
+            return { channel, sent: true };
+        } catch (error) {
+            console.error(`[Twitch:${channel}]`, error?.message || error);
+            return { channel, sent: false, error };
+        }
+    }
+
+    async #sendDiscordNotification(user, notification) {
+        if (!this.discordClient) {
+            throw new Error('Discord client is not configured.');
+        }
+
+        const channel = this.#notificationTarget(notification);
+        if (!channel) {
+            throw new Error('Discord notification channel is missing.');
+        }
+
+        const textChannel = await this.discordClient.channels.fetch(channel);
+        if (!textChannel || typeof textChannel.send !== 'function') {
+            throw new Error(`Discord channel ${channel} is not text-based.`);
+        }
+
+        await textChannel.send(this.#notificationMessage(user, notification));
+    }
+
+    async #sendTelegramNotification(user, notification) {
+        if (!this.telegramService) {
+            throw new Error('Telegram service is not configured.');
+        }
+
+        const chatId = this.#notificationTarget(notification);
+        if (!chatId) {
+            throw new Error('Telegram notification chat is missing.');
+        }
+
+        await this.telegramService.sendNotification(chatId, this.#notificationMessage(user, notification));
+    }
+
+    #notificationTarget(notification) {
+        if (typeof notification === 'string' || typeof notification === 'number') {
+            return notification;
+        }
+        if (notification?.id !== undefined) {
+            return notification.id;
+        }
+        return null;
+    }
+
+    #notificationMessage(user, notification) {
+        const customMessage = typeof notification === 'object'
+            ? notification?.message
+            : null;
+        const template = typeof customMessage === 'string' && customMessage.trim().length > 0
+            ? customMessage
+            : this.config.TWITCH.defaultMessage;
+        return String(template || '').replaceAll('{twitch}', `https://twitch.tv/${user.name}`);
     }
 }

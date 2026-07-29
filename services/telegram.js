@@ -29,6 +29,20 @@ export class TelegramService {
         void this.#startBot(token);
     }
 
+    async sendNotification(chatId, text) {
+        const message = String(text || '').trim().slice(0, TELEGRAM_MAX_MESSAGE_LENGTH);
+        if (message.length === 0) {
+            return;
+        }
+        if (!this.bot) {
+            throw new Error('Telegram bot is not initialized.');
+        }
+
+        await this.bot.sendMessage(chatId, message, {
+            disable_web_page_preview: true,
+        });
+    }
+
     async #startBot(token) {
         const pollTimeoutSec = parsePositiveInt(
             this.config.TELEGRAM?.POLL_TIMEOUT_SEC,

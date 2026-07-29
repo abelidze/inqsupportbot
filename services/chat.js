@@ -26,6 +26,7 @@ export class ChatService {
         this.config = config;
         this.backendClient = backendClient;
         this.getLastSongText = getLastSongText;
+        this.localCommands = [];
         this.commands = [];
         this.streamerData = {};
         this.channelContext = {};
@@ -67,6 +68,17 @@ export class ChatService {
         return this.streamerData;
     }
 
+    registerCommand(regex, handler) {
+        if (!(regex instanceof RegExp)) {
+            throw new TypeError('Command regex must be a RegExp.');
+        }
+        if (typeof handler !== 'function') {
+            throw new TypeError('Command handler must be a function.');
+        }
+
+        this.localCommands.push({ regex, handler });
+    }
+
     async updateData(isLooped = true) {
         try {
             await this.#refreshCommands();
@@ -88,6 +100,42 @@ export class ChatService {
         let tokens = null;
         let isCommand = false;
         this.#aichatRememberChannel(channel, username, msg);
+        for (const command of this.localCommands) {
+            command.regex.lastIndex = 0;
+            const match = command.regex.exec(msg);
+            if (!match) {
+                continue;
+            }
+
+            try {
+                const result = await command.handler({
+                    channel,
+                    uuid,
+                    username,
+                    message: msg,
+                    match,
+                });
+                const answer = typeof result === 'string' ? { text: result } : result;
+                if (answer?.text) {
+                    callback({
+                        intent: 'cmd',
+                        action: 'cmd',
+                        command: true,
+                        ...answer,
+                    });
+                }
+            } catch (error) {
+                console.error('[CommandError]', error?.message || error);
+                callback({
+                    text: `Command failed: ${error?.message || error}`,
+                    intent: 'cmd',
+                    action: 'cmd',
+                    command: true,
+                });
+            }
+            return true;
+        }
+
         for (const cmd of this.commands) {
             if ((tokens = msg.match(cmd.regex)) !== null) {
                 tokens[tokens.length - 1] = cmd.answer.replace(/{\s*query\s*}/i, tokens[tokens.length - 1].trim());

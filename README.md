@@ -63,6 +63,7 @@ const path = require('path')
 process.env.GOOGLE_APPLICATION_CREDENTIALS = path.resolve(path.join(__dirname, '<ACCOUNT_KEY_FILENAME>.json'));
 
 module.exports = {
+    debug: false,
     API_OPTIONS: {
         baseUrl: '<APP_BASE_URL>',
         headers: {
@@ -131,6 +132,33 @@ module.exports = {
 * `YOUTUBE_CLIENT_SECRET` - YouTube Data API v3 Client-Secret
 * `YOUTUBE_REDIRECT` - redirect url for YouTube Data API v3 OAuth
 * `YOUTUBE_API_KEY` - YouTube Data API v3 [API-key](https://console.developers.google.com/apis/credentials)
+
+Stream start notifications
+--------------------------
+
+Each streamer can notify Discord, Telegram, or both. A destination-specific `message` overrides `TWITCH.defaultMessage`; an omitted or empty `message` uses the default. The `{twitch}` placeholder is replaced with the stream URL.
+
+```js
+TWITCH: {
+    defaultMessage: '{twitch} @here Stream is live!',
+    streamers: {
+        '<TWITCH_CHANNEL_NAME>': {
+            notification: {
+                discord: {
+                    id: '<DISCORD_CHANNEL_ID>',
+                    message: '{twitch} @here Custom Discord message',
+                },
+                telegram: {
+                    id: '<TELEGRAM_CHAT_ID>',
+                    message: '{twitch} Custom Telegram message',
+                },
+            },
+        },
+    },
+}
+```
+
+Set `debug: true` and restart the bot to enable `!stream <streamer_name>`. The command sends the configured stream-start notifications without waiting for a real EventSub event and reports delivery results in chat. Telegram accepts the equivalent `/stream <streamer_name>` command. Keep debug mode disabled in production because any chat user who can invoke commands can trigger the simulation.
 
 
 Running
