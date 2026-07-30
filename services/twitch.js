@@ -3,6 +3,7 @@ import { ApiClient } from '@twurple/api';
 import { ChatClient } from '@twurple/chat';
 import { EventSubHttpListener, ReverseProxyAdapter } from '@twurple/eventsub-http';
 import { NgrokAdapter } from '@twurple/eventsub-ngrok';
+import { template } from '../utils.js';
 
 const DEBUG_STREAM_COMMAND_PATTERN = /^!stream(?:\s+([a-z0-9_-]+))?\s*$/i;
 
@@ -229,9 +230,10 @@ export class TwitchService {
         const customMessage = typeof notification === 'object'
             ? notification?.message
             : null;
-        const template = typeof customMessage === 'string' && customMessage.trim().length > 0
+        const messageTemplate = typeof customMessage === 'string' && customMessage.trim().length > 0
             ? customMessage
             : this.config.TWITCH.defaultMessage;
-        return String(template || '').replaceAll('{twitch}', `https://twitch.tv/${user.name}`);
+        const streamerData = this.chatService.getStreamerData()[user.name] || { twitch: `https://twitch.tv/${user.name}` };
+        return template(String(messageTemplate || ''), streamerData);
     }
 }

@@ -302,6 +302,7 @@ export class ChatService {
                 const data = await this.#getStreamData(this.config.TWITCH_CLIENT_ID, token, channel);
                 this.streamerData[channel] = {
                     ...data,
+                    twitch: `https://twitch.tv/${channel}`,
                     bio: streamer.bio || '',
                     clip: this.getLastSongText(null) || '-',
                     age: typeof streamer.age === 'number'
