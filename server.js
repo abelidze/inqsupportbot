@@ -12,6 +12,7 @@ import { TelegramService } from './services/telegram.js';
 import { TwitchService } from './services/twitch.js';
 import { WebSocketService } from './services/web.js';
 import { YoutubeService } from './services/youtube.js';
+import { RustPlusService } from './services/rustplus-manager.js';
 
 const applyEnvOverrides = () => {
     if (process.env.REDIS_HOST) {
@@ -89,7 +90,11 @@ const broadcastService = new BroadcastService({
 
 donationAlertsService = new DonationAlertsService({ config, broadcastService });
 
-const webSocketService = new WebSocketService({ config, discordClient });
+const rustPlusService = new RustPlusService({ config, discordClient });
+const webSocketService = new WebSocketService({
+    config, discordClient,
+    handleRequest: (req, res) => rustPlusService?.loginWeb?.handle(req, res),
+});
 const discordService = new DiscordService({
     config,
     backendClient,
@@ -111,6 +116,8 @@ const main = async () => {
     telegramService.start();
     twitchService.start();
     discordService.start();
+    rustPlusService.start();
+    process.once('exit', () => rustPlusService.stop());
 };
 
 main().catch((error) => {

@@ -160,6 +160,49 @@ TWITCH: {
 
 Set `debug: true` and restart the bot to enable `!stream <streamer_name>`. The command sends the configured stream-start notifications without waiting for a real EventSub event and reports delivery results in chat. Telegram accepts the equivalent `/stream <streamer_name>` command. Keep debug mode disabled in production because any chat user who can invoke commands can trigger the simulation.
 
+Rust+ in Discord
+----------------
+
+A **tracker** is a Discord message that shows live server time, player count, teammates online, and storage contents.
+
+### Connect your team
+
+Discord admins can use `/rust` right away. Use `/rust manage` to give other Discord roles access.
+
+1. **Sign in.** Run `/rust login`, open **Link Rust+ account**, and follow the Steam sign-in prompts. Scan the QR code with the Steam mobile app.
+2. **Pair your server.** Run `/rust pair` in the Discord channel where you want the tracker. Within ten minutes, choose **Rust+ → Pair with Server** in game. Your tracker appears in that channel.
+3. **Pair your devices.** Choose **Pair** on a Storage Monitor, Smart Switch, or Smart Alarm in game. Teammates who sign in and pair the same server can add devices to the same tracker.
+
+### Manage devices and alerts
+
+- **Switches and storage.** Open `/rust devices` to inspect inventories, toggle switches, or mark favorites. Assign a switch the command `gate` and enable chat control to use `!gate on` and `!gate off`.
+- **Tool Cupboard (TC).** Your team's first paired TC monitor becomes the main TC and alerts the channel if the base starts decaying or the monitor is destroyed. Choose **Set as main TC** in `/rust devices` to change it. Other storage monitors start muted.
+- **Raid alerts.** Wire a Seismic Sensor to a paired Smart Alarm. When triggered, it posts the alarm's in-game message to Discord. Set default alert roles with `/rust edit` or mute individual devices in `/rust devices`.
+
+Pair in another channel to add a linked tracker. It shares the team's devices but has its own alert settings. Deleting the last tracker stops monitoring that team on that server.
+
+### In Rust team chat
+
+Every teammate can use these commands. The default prefix is `!`. Change it with `/rust edit` if it conflicts with a server plugin.
+
+| Command | What you get |
+| --- | --- |
+| `!time` | In-game time |
+| `!pop` | Server player count |
+| `!online` | Teammates currently online |
+| `!upkeep` | Upkeep left in each paired TC |
+| `!connect` | A command to paste into the Rust F1 console. If the address is missing, set it with `/rust edit`. |
+| `!timer Furnace 1h20m` | A reminder in team chat when the timer expires. `!timer 10` sets an unnamed ten-minute timer. |
+| `!help` | All available commands, including your device commands |
+
+**Bot setup and Discord permissions**
+
+>! Invite the bot with the `bot` and `applications.commands` scopes. Give it **View Channel**, **Send Messages**, and **Read Message History** in the tracker channel. Add **Send Messages in Threads** for threads, **Embed Links** for status cards, and **Attach Files** for item icons.
+
+>! For local Windows testing, run `yarn install` and `node server.js`, then open the sign-in link on that PC. For Docker, the inq.name Compose and nginx files already route `/rust/login` to the bot. On another host, set `RUSTPLUS_PUBLIC_URL` to your public HTTPS address and proxy that path to port 9090.
+
+>! Keep the bot's `data` directory private and persistent so sign-ins and pairings survive restarts. The host needs outbound HTTPS and access to `mtalk.google.com:5228` for pairing and alarm notifications.
+
 
 Running
 -------

@@ -1,3 +1,4 @@
+import { createServer } from 'node:http';
 import cookie from 'cookie';
 import dialogflow from 'dialogflow';
 import redis from 'redis';
@@ -5,13 +6,19 @@ import shortid from 'shortid';
 import socketIo from 'socket.io';
 
 export class WebSocketService {
-    constructor({ config, discordClient }) {
+    constructor({ config, discordClient, handleRequest = () => false }) {
         this.config = config;
         this.discordClient = discordClient;
         this.uuidToClient = {};
         this.shortidToUuid = {};
         this.dialogClient = new dialogflow.SessionsClient();
-        this.server = socketIo(9090, { serveClient: false });
+        const http = createServer((req, res) => {
+            if (handleRequest(req, res)) return;
+            res.writeHead(404);
+            res.end();
+        });
+        this.server = socketIo(http, { serveClient: false });
+        http.listen(9090);
     }
 
     start() {
