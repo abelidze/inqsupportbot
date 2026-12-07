@@ -2,6 +2,7 @@ import discord from 'discord.js';
 import shortid from 'shortid';
 import storage from '../storage.js'
 import { sleep } from '../utils.js';
+import { SteamTicketService } from './steam-tickets.js';
 
 const MAX_DELAY_MS = 60_000;
 const BASE_DELAY_MS = 2_000;
@@ -35,6 +36,7 @@ export class DiscordService {
     }
 
     start() {
+        new SteamTicketService({ client: this.client, config: this.config, profiles: storage.steamProfiles, tickets: storage.steamTickets }).start();
         this.client.once(discord.Events.ClientReady, (client) => {
             console.log('[Discord] Hi, %s!', client.user.tag);
             for (const id of storage.rooms.keys()) {

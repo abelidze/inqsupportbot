@@ -47,6 +47,40 @@ Requirements
 * Node.JS 22.0+
 
 
+Running
+-------
+
+> **Simple Node.JS**
+
+```sh
+npm install && node server.js
+# or
+yarn install && node server.js
+```
+
+> **Shell script with auto-restart**
+
+```sh
+npm install && ./loopbot.sh
+# or
+yarn install && ./loopbot.sh
+```
+
+> **With run script**
+
+```sh
+npm install && npm run start
+# or
+yarn install && yarn start
+```
+
+> **Dockerfile**
+
+```sh
+docker build .
+```
+
+
 Configuration
 -------------
 
@@ -204,38 +238,35 @@ Every teammate can use these commands. The default prefix is `!`. Change it with
 >! Keep the bot's `data` directory private and persistent so sign-ins and pairings survive restarts. The host needs outbound HTTPS and access to `mtalk.google.com:5228` for pairing and alarm notifications.
 
 
-Running
--------
+Discord Steam role tickets
+--------------------------
 
-> **Simple Node.JS**
+A **Steam ticket** is a Discord message where members can join or leave a role using their Steam profile.
 
-```sh
-npm install && node server.js
-# or
-yarn install && node server.js
-```
+### Post a ticket
 
-> **Shell script with auto-restart**
+As a server admin, run `/steam ticket` in the signup channel. Choose a role, then enter a title and instructions. The border color, image, and private welcome and leave messages are optional.
 
-```sh
-npm install && ./loopbot.sh
-# or
-yarn install && ./loopbot.sh
-```
+Use `/steam edit` to change the panel or move active members to a new role. Save again to retry any pending moves. Deleting the panel closes signups and preserves existing roles.
 
-> **With run script**
+### Join or leave
 
-```sh
-npm install && npm run start
-# or
-yarn install && yarn start
-```
+- **Join** asks for your Steam64ID or Steam Community profile link the first time. On every join, the bot checks your saved profile. You get the role if Steam confirms there’s no Rust game ban. Wait one minute between attempts.
+- **Leave** keeps your profile for next time. If the bot gave you the role, it removes it once you've left every ticket that grants it.
 
-> **Dockerfile**
+### Manage the player directory
 
-```sh
-docker build .
-```
+| Admin command | What it does |
+| --- | --- |
+| `/steam list` | Browse this server's players privately. Filter by ticket to see current and former members, or look up a profile by exact Steam or Discord ID. |
+| `/steam add discord_id:<id> steam_id:<id>` | Save or update a player's Steam profile for reuse across servers. |
+| `/steam clear` | Add `discord_id` to forget one player. Omit it to clear this server's directory after confirmation. Roles stay assigned, and profiles remembered by other servers remain available. |
+
+**Bot setup and Discord permissions**
+
+>! Set `STEAM_WEB_API_KEY` in the environment or at the top level of `config/index.cjs`. The environment value takes precedence.
+
+>! Give the bot **Manage Roles** and place its highest role above the role the ticket grants. In the panel channel, allow **View Channel**, **Send Messages**, and **Embed Links**.
 
 
 Contact
