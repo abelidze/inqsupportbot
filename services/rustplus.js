@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import { RustPlusClient, RustPlusError } from '../api/rustplus.js';
 import { RustPlusTeamClient } from '../api/rustplus-team.js';
-import { ENTITY_TYPES, RUST_COMMANDS, parseEntityId } from '../api/rustplus-pairing.js';
+import { ENTITY_TYPES, RUST_COMMANDS, commandAliases, parseEntityId } from '../api/rustplus-pairing.js';
 import { rustMapsUrl } from '../api/rustplus-map.js';
 
 const POLL_INTERVAL_MS = 30_000;
@@ -118,15 +118,21 @@ export class RustPlusSession {
         this.relay?.sync();
         this.prefix = next?.commandPrefix ?? '!';
         if (typeof this.prefix !== 'string' || !this.prefix || /\s/u.test(this.prefix)) this.prefix = '!';
+        this.commands = new Map();
+        for (const command of RUST_COMMANDS) {
+            this.commands.set(command, command);
+            for (const alias of commandAliases(next?.commandAliases?.[command])) this.commands.set(alias, command);
+        }
         const devices = new Map();
         for (const configured of next?.devices ?? []) {
             const existing = this.devices.get(configured.id);
             const device = existing?.kind === configured.kind && existing.pairedAt === configured.pairedAt ? existing : {};
             Object.assign(device, configured, {
-                alias: configured.alias?.toLowerCase() || '',
+                alias: configured.alias || '',
                 action: configured.action ?? (configured.kind === 'switch' ? 'toggle' : 'status'),
             });
             devices.set(device.id, device);
+            for (const alias of commandAliases(device.alias)) this.commands.set(alias, device.id);
         }
         for (const device of this.devices.values()) {
             if (device !== devices.get(device.id)) {
@@ -139,6 +145,7 @@ export class RustPlusSession {
     }
 
     snapshot() {
+        const paired = new Set(this.relay?.eligibleSteamIds);
         const devices = [...this.devices.values()].map((device) => ({
             id: device.id, name: device.name, kind: device.kind, alias: device.alias, action: device.action,
             favorite: Boolean(device.favorite), image: device.image ?? null, notifications: device.notifications,
@@ -162,7 +169,7 @@ export class RustPlusSession {
                     && (!deathTime || Math.abs(deathTime * 1000 - death.time) <= 120_000)
                     ? death.killerName : null;
                 return { steamId, name: member.name || 'Unnamed', online: Boolean(member.isOnline), alive, deathTime, killerName,
-                    paired: Boolean(this.relay?.eligibleSteamIds.includes(steamId)),
+                    paired: paired.has(steamId),
                     afk: Boolean(member.isOnline && alive !== false && activity?.afk && Date.now() - activity.seenAt <= TEAM_OBSERVATION_GAP_MS) };
             }),
             devices, mainTc: devices.find((device) => device.id === this.credentials?.mainTcId) ?? null,
@@ -299,11 +306,11 @@ export class RustPlusSession {
                 });
                 this.relay = relay;
                 relay.on('broadcast', (broadcast) => this.#onBroadcast(relay, broadcast));
-                relay.on('sourceDisconnected', () => {
+                relay.on('sourceDisconnected', (_steamId, code) => {
                     if (relay !== this.relay || !this.running) return;
                     if (this.online && !relay.connected) {
                         this.#closeRelay();
-                        this.#setStatus('Rust+ relay disconnected. Reconnecting.');
+                        this.#setStatus('Rust+ relay disconnected. Reconnecting.', Number.isInteger(code) ? `WebSocket close ${code}` : undefined);
                     }
                     this.refresh();
                 });
@@ -355,10 +362,10 @@ export class RustPlusSession {
         }
     }
 
-    #setStatus(status) {
+    #setStatus(status, detail) {
         if (this.status !== status) {
             this.status = status;
-            console.log(`[Rust+] ${status}`);
+            console.log(`[Rust+] [${this.sessionId}] ${status}${detail ? ` (${detail})` : ''}`);
             if (this.running) this.onUpdate();
         }
     }
@@ -683,11 +690,11 @@ export class RustPlusSession {
         return { key, timers };
     }
 
-    #setTeamTimer(args) {
+    #setTeamTimer(args, command) {
         const time = args.at(-1) || '';
         const milliseconds = timerDuration(time);
         if (!Number.isSafeInteger(milliseconds) || milliseconds < 1000 || milliseconds > MAX_TIMER_MS) {
-            return `Use ${this.prefix}timer [name] <time>, e.g. 15s, 1h20m, 300m or 10 (minutes). Maximum: 168h.`;
+            return `Use ${this.prefix}${command} [name] <time>, e.g. 15s, 1h20m, 300m or 10 (minutes). Maximum: 168h.`;
         }
         const name = args.slice(0, -1).join(' ');
         if (name.length > 50) return 'Use a timer name of up to 50 characters.';
@@ -787,9 +794,9 @@ export class RustPlusSession {
         const text = message.message?.trim();
         if (!text?.startsWith(this.prefix)) return;
         const [name, ...args] = text.slice(this.prefix.length).trim().split(/\s+/u);
-        const command = name.toLowerCase();
-        const device = [...this.devices.values()].find((entry) => entry.alias === command);
-        if (!command || (!device && !RUST_COMMANDS.has(command))) return;
+        const command = name.normalize('NFC').toLowerCase();
+        const target = this.commands.get(command);
+        if (!target) return;
 
         const sender = message.steamId?.toString();
         if (!sender || !this.#teamMember(sender)) return;
@@ -806,15 +813,15 @@ export class RustPlusSession {
         const pairing = { ...this.credentials };
         let reply;
         try {
-            switch (command) {
+            switch (target) {
             case 'time': reply = await this.gameTime(); break;
             case 'pop': reply = await this.playerCount(); break;
             case 'online': reply = this.teamStatus(); break;
             case 'upkeep': reply = this.upkeepStatus(); break;
             case 'connect': reply = this.connectCommand() ?? 'No game address has been set for this server.'; break;
-            case 'timer': reply = this.#setTeamTimer(args); break;
-            case 'help': reply = this.#commandHelp(); break;
-            default: reply = await this.#deviceCommand(relay, device, sender, args);
+            case 'timer': reply = this.#setTeamTimer(args, command); break;
+            case 'help': reply = this.#commandHelp(args[0]); break;
+            default: reply = await this.#deviceCommand(relay, this.devices.get(target), sender, args, command);
             }
         } catch (error) {
             reply = error instanceof RustPlusError ? error.message : 'Rust+ could not run that command.';
@@ -827,29 +834,45 @@ export class RustPlusSession {
         }
     }
 
-    #commandHelp() {
-        const aliases = [...this.devices.values()].map((device) => device.alias).filter(Boolean);
-        return [...RUST_COMMANDS, ...aliases].map((command) => this.prefix + command).join(', ');
+    #commandHelp(page = '1') {
+        const names = [...this.commands.keys()].map(command => this.prefix + command);
+        const all = names.join(', ');
+        if (all.length <= TEAM_MESSAGE_LENGTH) return all;
+        const next = ` · ${this.prefix}help `;
+        const limit = TEAM_MESSAGE_LENGTH - next.length - String(names.length).length;
+        const pages = [];
+        let line = '';
+        for (const name of names) {
+            if (line.length + 2 + name.length > limit) {
+                pages.push(line);
+                line = '';
+            }
+            line += (line ? ', ' : '') + name;
+        }
+        pages.push(line);
+        const index = Number(page) - 1;
+        if (!Number.isInteger(index) || !pages[index]) return `Use ${this.prefix}help with a page from 1 to ${pages.length}.`;
+        return pages[index] + (index + 1 < pages.length ? next + (index + 2) : '');
     }
 
-    async #deviceCommand(relay, device, sender, args) {
+    async #deviceCommand(relay, device, sender, args, command) {
         args = args.map(value => value.toLowerCase());
         if (device.kind !== 'switch' || device.action === 'status') {
             if (args.length && (args.length !== 1 || args[0] !== 'status')) {
-                return `Use ${this.prefix}${device.alias} for device status.`;
+                return `Use ${this.prefix}${command} for device status.`;
             }
             await this.#refreshDevice(relay, device);
             return `${device.name}: ${this.#deviceStatus(device)}.`;
         }
         const action = args[0] || 'toggle';
         if (args.length > 1 || !['toggle', 'on', 'off', 'status'].includes(action)) {
-            return `Use ${this.prefix}${device.alias} with on, off, or status.`;
+            return `Use ${this.prefix}${command} with on, off, or status.`;
         }
         if (!this.#teamMember(sender)) return 'You are no longer in this Rust team.';
         const active = action === 'status'
             ? Boolean((await this.#getDevice(relay, device)).value)
             : await this.#writeSwitch(relay, device, action === 'toggle' ? null : action === 'on',
-                () => device.action !== 'status' && this.#teamMember(sender));
+                () => this.commands.get(command) === device.id && device.action !== 'status' && this.#teamMember(sender));
         return `${device.name} is ${active ? 'on' : 'off'}.`;
     }
 }

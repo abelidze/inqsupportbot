@@ -5,7 +5,10 @@ import { checkTicketRole, SteamRoles } from './steam-roles.js';
 
 const privateFlags = { flags: discord.MessageFlags.Ephemeral };
 const noMentions = { parse: [] };
-const defaultReplies = { welcome: 'Welcome!', leave: 'See you later!' };
+const signupDefaults = {
+    signupTitle: 'Join Steam role ticket', steamLabel: 'Steam64ID or Steam profile URL', steamPlaceholder: '',
+    welcome: 'Welcome!', leave: 'See you later!',
+};
 const panelColors = {
     Default: null, Red: 0xff0000, Orange: 0xff8000, Yellow: 0xffd700, Green: 0x2ecc71,
     Blue: 0x3498db, Purple: 0x9b59b6, Pink: 0xff69b4, White: 0xffffff, Black: 0x000000,
@@ -19,12 +22,9 @@ const steamOption = opt => opt.setName('steam_id').setDescription('Exact Steam64
 const command = new discord.SlashCommandBuilder()
     .setName('steam').setDescription('Manage Steam role tickets and the player directory')
     .setDefaultMemberPermissions(discord.PermissionFlagsBits.Administrator)
-    .addSubcommand(sub => sub.setName('ticket').setDescription('Post a Steam role ticket in this channel')
-        .addRoleOption(opt => opt.setName('role').setDescription('Role given to eligible members').setRequired(true))
-        .addStringOption(colorOption))
-    .addSubcommand(sub => sub.setName('edit').setDescription('Edit a ticket or retry pending role changes')
-        .addStringOption(opt => ticketOption(opt).setRequired(true))
-        .addRoleOption(opt => opt.setName('role').setDescription('Replacement role for active members'))
+    .addSubcommand(sub => sub.setName('ticket').setDescription('Post or edit a Steam role ticket')
+        .addRoleOption(opt => opt.setName('role').setDescription('Role to grant (required for a new ticket)'))
+        .addStringOption(opt => opt.setName('edit').setDescription('Existing ticket to edit').setAutocomplete(true))
         .addStringOption(colorOption))
     .addSubcommand(sub => sub.setName('list').setDescription('Browse players or look up an exact global profile')
         .addStringOption(ticketOption).addStringOption(steamOption).addStringOption(discordOption))
@@ -50,10 +50,11 @@ function discordId(value) {
     return value;
 }
 
-function field(id, label, max, value = '', required = true, style = discord.TextInputStyle.Short) {
+function field(id, label, max, value, { optional, paragraph, placeholder } = {}) {
     const input = new discord.TextInputBuilder().setCustomId(id).setLabel(label)
-        .setStyle(style).setRequired(required).setMaxLength(max);
+        .setStyle(paragraph ? discord.TextInputStyle.Paragraph : discord.TextInputStyle.Short).setRequired(!optional).setMaxLength(max);
     if (value) input.setValue(value);
+    if (placeholder) input.setPlaceholder(placeholder);
     return row(input);
 }
 
@@ -66,16 +67,39 @@ function panelColor(input) {
     return Number.parseInt(match[1], 16);
 }
 
+function buttonLabel(value) {
+    const text = value.trim();
+    if (!text || text.length > 80 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(text)) {
+        throw new SteamTicketError('Enter 1 to 80 characters on one line for each button label.');
+    }
+    return text;
+}
+
 function panelForm(ticket, roleId, color) {
     const id = ticket ? `steam:edit:${ticket.id}:${ticket.revision}:${roleId}` : 'steam:create:' + roleId;
     return new discord.ModalBuilder()
         .setCustomId(color ? `${id}:${panelColor(color) ?? 'default'}` : id)
         .setTitle(ticket ? 'Edit Steam ticket' : 'Create Steam ticket')
         .addComponents(field('title', 'Title', 256, ticket?.title),
-            field('description', 'Description', 4000, ticket?.description, true, discord.TextInputStyle.Paragraph),
-            field('image', 'Image URL (optional)', 2048, ticket?.image, false),
-            field('welcome', 'Welcome message', 2000, ticket?.welcome ?? defaultReplies.welcome, false, discord.TextInputStyle.Paragraph),
-            field('leave', 'Leave message', 2000, ticket?.leave ?? defaultReplies.leave, false, discord.TextInputStyle.Paragraph));
+            field('description', 'Description', 4000, ticket?.description, { paragraph: true }),
+            field('image', 'Image URL (optional)', 2048, ticket?.image, { optional: true }),
+            field('joinLabel', 'Join button text', 80, ticket?.joinLabel ?? 'Join'),
+            field('leaveLabel', 'Leave button text', 80, ticket?.leaveLabel ?? 'Leave'));
+}
+
+function signupForm(ticket) {
+    const text = { ...signupDefaults, ...ticket };
+    return new discord.ModalBuilder().setCustomId(`steam:signup:${ticket.id}:${ticket.revision}`)
+        .setTitle('Edit signup form and replies').addComponents(
+            field('signupTitle', 'Signup form title', 45, text.signupTitle),
+            field('steamLabel', 'Steam profile field label', 45, text.steamLabel),
+            field('steamPlaceholder', 'Steam profile field placeholder (optional)', 100, text.steamPlaceholder, { optional: true }),
+            field('welcome', 'Private welcome message', 2000, text.welcome, { optional: true, paragraph: true }),
+            field('leave', 'Private leave message', 2000, text.leave, { optional: true, paragraph: true }));
+}
+
+function signupButton(userId, ticketId) {
+    return button(`wording:${userId}:${ticketId}`, 'Edit signup form and replies');
 }
 
 function panelMessage(ticket) {
@@ -83,7 +107,8 @@ function panelMessage(ticket) {
         embeds: [{ title: ticket.title, description: ticket.description,
             ...(ticket.color != null && { color: ticket.color }),
             ...(ticket.image && { image: { url: ticket.image } }) }],
-        components: [row(button('join', 'Join', discord.ButtonStyle.Success).setEmoji('✅'), button('leave', 'Leave'))],
+        components: [row(button('join', ticket.joinLabel ?? 'Join', discord.ButtonStyle.Success).setEmoji('✅'),
+            button('leave', ticket.leaveLabel ?? 'Leave'))],
         allowedMentions: noMentions,
     };
 }
@@ -209,12 +234,14 @@ export class SteamTicketService {
             if (submitted || (interaction.isButton() && ['join', 'leave'].includes(action))) {
                 const id = submitted ? args[0] : interaction.message.id;
                 const ticket = this.roles.ticket(interaction.guildId, id, interaction.channelId);
-                if (submitted && interaction.message && interaction.message.id !== id) throw new SteamTicketError('Open Join on the current ticket.');
+                if (submitted && interaction.message && interaction.message.id !== id) throw new SteamTicketError('Open the current ticket and try again.');
                 if (action === 'join') {
                     this.roles.checkCooldown(interaction.user.id);
                     if (!this.roles.profiles.has(interaction.user.id)) {
                         return await interaction.showModal(new discord.ModalBuilder().setCustomId('steam:submit:' + ticket.id)
-                            .setTitle('Join Steam role ticket').addComponents(field('steam', 'Steam64ID or Steam profile URL', 512)));
+                            .setTitle(ticket.signupTitle ?? signupDefaults.signupTitle)
+                            .addComponents(field('steam', ticket.steamLabel ?? signupDefaults.steamLabel, 512, '',
+                                { placeholder: ticket.steamPlaceholder })));
                     }
                 }
                 await interaction.deferReply(privateFlags);
@@ -222,11 +249,24 @@ export class SteamTicketService {
                 else await this.roles.join(interaction.guild, id, interaction.user.id, submitted ? interaction.fields.getTextInputValue('steam') : undefined);
                 const reply = action === 'leave' ? 'leave' : 'welcome';
                 const current = this.roles.tickets.get(id);
-                return await interaction.editReply({ content: current[reply] ?? defaultReplies[reply], allowedMentions: noMentions });
+                return await interaction.editReply({ content: current[reply] ?? signupDefaults[reply], allowedMentions: noMentions });
             }
             requireAdmin(interaction);
             if (interaction.isModalSubmit() && ['edit', 'create'].includes(action)) return await this.#savePanel(interaction, action, args);
+            if (interaction.isModalSubmit() && action === 'signup') {
+                await interaction.deferReply(privateFlags);
+                const ticket = { ...this.roles.ticket(interaction.guildId, args[0]) };
+                for (const [key, fallback] of Object.entries(signupDefaults)) {
+                    ticket[key] = interaction.fields.getTextInputValue(key).trim() || fallback;
+                }
+                await this.roles.edit(ticket, Number(args[1]), () => requireAdmin(interaction));
+                return await interaction.editReply('Signup form and private replies updated.');
+            }
             if (!interaction.isButton() || args[0] !== interaction.user.id) throw new SteamTicketError('Run /steam to open your own controls.');
+            if (action === 'panel' || action === 'wording') {
+                const ticket = this.roles.ticket(interaction.guildId, args[1]);
+                return await interaction.showModal(action === 'panel' ? panelForm(ticket, ticket.roleId) : signupForm(ticket));
+            }
             if (action === 'page') return await interaction.update(directory(this.roles, interaction, args[1], args[2], Number(args[3])));
             if (action === 'cancel') return await interaction.update({ content: 'Clear cancelled.', components: [] });
             if (action === 'clear') {
@@ -253,11 +293,19 @@ export class SteamTicketService {
         requireAdmin(interaction);
         const sub = interaction.options.getSubcommand();
         const option = key => interaction.options.getString(key);
-        if (sub === 'ticket' || sub === 'edit') {
-            const ticket = sub === 'edit' ? this.roles.ticket(interaction.guildId, option('ticket')) : null;
-            const role = interaction.options.getRole('role') ?? interaction.guild.roles.cache.get(ticket?.roleId);
+        if (sub === 'ticket') {
+            const edit = option('edit');
+            const ticket = edit ? this.roles.ticket(interaction.guildId, edit) : null;
+            const selectedRole = interaction.options.getRole('role');
+            const color = option('color');
+            if (ticket && !selectedRole && !color) {
+                return interaction.reply({ ...privateFlags, content: 'What would you like to edit?',
+                    components: [row(button(`panel:${interaction.user.id}:${edit}`, 'Edit ticket panel'), signupButton(interaction.user.id, edit))] });
+            }
+            const role = selectedRole ?? interaction.guild.roles.cache.get(ticket?.roleId);
+            if (!edit && !role) throw new SteamTicketError('Choose a role for a new ticket, or select a ticket to edit.');
             checkTicketRole(interaction.guild, role);
-            return interaction.showModal(panelForm(ticket, role.id, option('color')));
+            return interaction.showModal(panelForm(ticket, role.id, color));
         }
         if (sub === 'list') {
             const filters = ['ticket', 'steam_id', 'discord_id'].filter(key => option(key));
@@ -284,6 +332,7 @@ export class SteamTicketService {
             return interaction.reply({ ...privateFlags, content: `Forget ${players(ids.length)} remembered by this guild?`,
                 components: [row(confirm, button('cancel:' + interaction.user.id, 'Cancel'))] });
         }
+        throw new SteamTicketError('This command has changed. Use /steam ticket and select a ticket to edit.');
     }
 
     async #savePanel(interaction, action, args) {
@@ -291,10 +340,12 @@ export class SteamTicketService {
         const existing = action === 'edit' ? this.roles.ticket(interaction.guildId, args[0]) : null;
         const roleId = action === 'edit' ? args[2] : args[0];
         const color = action === 'edit' ? args[3] : args[1];
-        const replyText = name => (interaction.fields.fields.get(name)?.value ?? existing?.[name])?.trim() || defaultReplies[name];
+        if (!interaction.fields.fields.has('joinLabel')) throw new SteamTicketError('This form has changed. Run /steam ticket to open it again.');
         const ticket = { ...existing, guildId: interaction.guildId, channelId: existing?.channelId ?? interaction.channelId, roleId,
             title: interaction.fields.getTextInputValue('title').trim(), description: interaction.fields.getTextInputValue('description').trim(),
-            image: interaction.fields.getTextInputValue('image').trim(), welcome: replyText('welcome'), leave: replyText('leave') };
+            image: interaction.fields.getTextInputValue('image').trim(),
+            joinLabel: buttonLabel(interaction.fields.getTextInputValue('joinLabel')),
+            leaveLabel: buttonLabel(interaction.fields.getTextInputValue('leaveLabel')) };
         if (color !== undefined) ticket.color = color === 'default' ? null : Number(color);
         if (!ticket.title || !ticket.description) throw new SteamTicketError('Enter a title and description.');
         if (ticket.image && (!URL.canParse(ticket.image) || !['http:', 'https:'].includes(new URL(ticket.image).protocol))) {
@@ -311,7 +362,8 @@ export class SteamTicketService {
                 requireAdmin(interaction);
                 const message = await channel.send(payload);
                 this.roles.tickets.set(message.id, { ...ticket, id: message.id, revision: 1 });
-                return await interaction.editReply('Steam ticket posted.');
+                return await interaction.editReply({ content: 'Steam ticket posted.',
+                    components: [row(signupButton(interaction.user.id, message.id))] });
             }
             await this.roles.edit(ticket, Number(args[1]), () => {
                 requireAdmin(interaction);
@@ -323,7 +375,7 @@ export class SteamTicketService {
             throw new SteamTicketError('The ticket panel was deleted.');
         }
         const pending = await this.roles.migrate(interaction.guild, ticket.id);
-        return interaction.editReply(pending ? `Panel saved. Role changes are pending for ${players(pending)}. Save /steam edit again to retry.`
-            : 'Steam ticket updated.');
+        return interaction.editReply({ content: pending ? `Panel saved. Role changes are pending for ${players(pending)}. Edit and save the ticket again to retry.`
+            : 'Steam ticket updated.', components: [row(signupButton(interaction.user.id, ticket.id))] });
     }
 }

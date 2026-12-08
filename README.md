@@ -209,15 +209,23 @@ Discord admins can use `/rust` right away. Use `/rust manage` to give other Disc
 
 ### Manage devices and alerts
 
-- **Switches and storage.** Open `/rust devices` to inspect inventories, toggle switches, or mark favorites. Assign a switch the command `gate` and enable chat control to use `!gate on` and `!gate off`.
+- **Switches and storage.** Open `/rust devices` to inspect inventories, toggle switches, or mark favorites. A switch can have several chat commands. Enter `gate, ворота` in its editor to use either `!gate on` or `!ворота on` when chat control is enabled.
 - **Tool Cupboard (TC).** Your team's first paired TC monitor becomes the main TC and alerts the channel if the base starts decaying or the monitor is destroyed. Choose **Set as main TC** in `/rust devices` to change it. Other storage monitors start muted.
 - **Raid alerts.** Wire a Seismic Sensor to a paired Smart Alarm. When triggered, it posts the alarm's in-game message to Discord. Set default alert roles with `/rust edit` or mute individual devices in `/rust devices`.
 
 Pair in another channel to add a linked tracker. It shares the team's devices but has its own alert settings. Deleting the last tracker stops monitoring that team on that server.
 
+### Highlight teammates by Discord role
+
+Select a linked player's Rust name to open their Discord profile. Players paired with Rust+ appear in ***bold italic***.
+
+Open `/rust edit` → **Team role groups** and select the Discord roles for a group. The first matching group sets the player's emoji. Turn on **Show separately online** to list that group's online members together. Offline teammates share one list.
+
+Use **Name and emoji** for a group's marker or **Warning emoji** for linked teammates who match no group. Both accept emoji like 🤡, shortcodes like `:clown:`, and custom emoji like `<:hammer:123456789012345678>`. These settings apply only to this tracker. [Preview a tracker with 64 teammates](assets/rustplus-team-preview.html).
+
 ### In Rust team chat
 
-Every teammate can use these commands. The default prefix is `!`. Change it with `/rust edit` if it conflicts with a server plugin.
+Every teammate can use these commands. In `/rust edit` → **Edit address and chat commands**, you can change the `!` prefix or add aliases. Enter one command per line, for example `time: время, часы`, to make `!время` and `!часы` work alongside `!time`.
 
 | Command | What you get |
 | --- | --- |
@@ -245,9 +253,11 @@ A **Steam ticket** is a Discord message where members can join or leave a role u
 
 ### Post a ticket
 
-As a server admin, run `/steam ticket` in the signup channel. Choose a role, then enter a title and instructions. The border color, image, and private welcome and leave messages are optional.
+As a server admin, run `/steam ticket` in the signup channel and choose a role. In the form, enter a title and instructions, add an optional image, and set the **Join** and **Leave** button labels. Use the `color` option for a colored border.
 
-Use `/steam edit` to change the panel or move active members to a new role. Save again to retry any pending moves. Deleting the panel closes signups and preserves existing roles.
+After posting, select **Edit signup form and replies** in the private confirmation to customize the form title, the Steam ID or URL prompt, its placeholder, and the private welcome and leave messages.
+
+To change either form later, run `/steam ticket` and choose the ticket in `edit`. Selecting a new role moves active members to it. Save the panel again to retry any pending moves. Deleting the panel closes signups and preserves existing roles.
 
 ### Join or leave
 

@@ -1,9 +1,11 @@
 import discord from 'discord.js';
 import { createHash } from 'node:crypto';
 import { RustPlusError } from '../api/rustplus.js';
-import { supportsDeviceAlerts } from '../api/rustplus-pairing.js';
+import { commandAliases, MAX_DEVICE_ALIASES_LENGTH, RUST_COMMANDS, supportsDeviceAlerts } from '../api/rustplus-pairing.js';
 import { hasRustAccess, isRustAdmin } from '../api/rustplus-access.js';
+import { rosterText } from './rustplus-roster.js';
 import { inventoryImage, inventoryLines, hasItemIcon, itemIconImage, itemIconPickerImage, searchItemIcons } from './rustplus-inventory.js';
+import { defaultTeamRoles, requireTeamRoleKey, teamRoleKey, teamRoleModal, teamRolePanel } from './rustplus-role-settings.js';
 
 const noMentions = { parse: [] };
 const privateReply = { flags: discord.MessageFlags.Ephemeral, allowedMentions: noMentions };
@@ -15,13 +17,13 @@ const command = new discord.SlashCommandBuilder()
     .addSubcommand((sub) => sub.setName('devices').setDescription('Browse devices and manage commands, favorites and notifications')
         .addStringOption((opt) => opt.setName('tracker').setDescription('Server tracker in this channel').setAutocomplete(true))
         .addStringOption((opt) => opt.setName('device').setDescription('Paired device').setAutocomplete(true)))
-    .addSubcommand((sub) => sub.setName('edit').setDescription('Edit a server tracker’s address, chat prefix and alert roles')
+    .addSubcommand((sub) => sub.setName('edit').setDescription('Edit tracker settings, alerts and team role groups')
         .addStringOption((opt) => opt.setName('tracker').setDescription('Server tracker in this channel').setAutocomplete(true)))
     .addSubcommand((sub) => sub.setName('manage').setDescription('Choose which Discord roles can use Rust commands (administrators only)'))
     .toJSON();
 
 const kindNames = { storage: 'Storage Monitor', alarm: 'Smart Alarm', switch: 'Smart Switch' };
-const kindIcons = { storage: '📦', alarm: '🔔', switch: '🔌' };
+const smartItemIcons = { switch: 'smart.switch', alarm: 'smart.alarm' };
 const clip = (text, limit) => text.length <= limit ? text : text.slice(0, limit - 1) + '…';
 const label = (value) => discord.escapeMarkdown(String(value ?? '').replace(/[\r\n]/g, ' '));
 function pairingKey(binding) {
@@ -31,6 +33,8 @@ function pairingKey(binding) {
 }
 
 const itemIcon = (shortname) => `https://files.facepunch.com/rust/item/${shortname}_512.png`;
+const storageImage = (cupboard, storage) => itemIcon(cupboard ? 'cupboard.tool' : storage ? 'box.wooden.large' : 'storage.monitor');
+const settingsId = (viewer, binding, action) => `rust-settings:${viewer}:${binding.id}:${pairingKey(binding)}:${action}`;
 
 function serverImage(value) {
     if (typeof value !== 'string' || value.length > 2048 || !URL.canParse(value)) return null;
@@ -41,9 +45,9 @@ function serverImage(value) {
 function deviceEmoji(device) {
     if (!device) return '⏳';
     if (device.missing) return '❌';
+    if (device.kind === 'alarm') return device.available !== false && device.active ? '🚨' : '📡';
     if (device.available === false) return '⬛';
     if (device.kind === 'switch') return device.active ? '🟩' : '⬛';
-    if (device.kind === 'alarm') return device.active ? '🚨' : '🔕';
     if (device.storage?.isCupboard) return device.storage.protectionExpiry > Date.now() / 1000 ? '⏳' : '⚠️';
     return device.available || device.storage ? '📦' : '⏳';
 }
@@ -63,21 +67,23 @@ function deviceImage(device, files, fallback) {
             return 'attachment://' + name;
         }
     }
-    return serverImage(device.image) || fallback;
+    return serverImage(device.image) || fallback || (smartItemIcons[device.kind] && itemIcon(smartItemIcons[device.kind]));
 }
 
-function storageEmbed(device, main, budget, inventories) {
+function storageEmbed(device, main, inventories) {
     const storage = device.storage?.capacity || device.storage?.isCupboard ? device.storage : null;
     const tc = main || device.isCupboard || storage?.isCupboard;
-    const type = tc ? 'Tool Cupboard' : storage ? 'Container' : 'Storage Monitor';
-    const title = `${device.favorite ? '⭐ ' : ''}${tc ? '🏠' : '📦'} ${clip(label(device.name), 80)}`;
-    const details = [type];
-    if (storage) details.push(`${storage.usedSlots}/${storage.capacity} slots`);
+    const title = `${tc ? '🏠' : '📦'} ${clip(label(device.name), 80)}`;
+    const details = [];
+    if (!tc) {
+        details.push(storage ? 'Container' : 'Storage Monitor');
+        if (storage) details.push(`${storage.usedSlots}/${storage.capacity} slots`);
+    }
     if (storage?.isCupboard) details.push(upkeepText(storage));
     else if (!storage) details.push(deviceEmoji(device));
     const embed = {
-        title, color: tc ? 0xb7593a : 0x7c7159, description: details.join(' · '),
-        thumbnail: { url: deviceImage(device, inventories, itemIcon(tc ? 'cupboard.tool' : storage ? 'box.wooden.large' : 'storage.monitor')) },
+        title, color: tc ? 0xb7593a : 0x7c7159, ...(details.length && { description: details.join(' · ') }),
+        thumbnail: { url: deviceImage(device, inventories, storageImage(tc, storage)) },
         fields: [],
     };
     if (!storage) return embed;
@@ -90,13 +96,21 @@ function storageEmbed(device, main, budget, inventories) {
         if (visible.length < items.length) embed.footer = { text: `Showing ${visible.length} of ${items.length} item types · /rust devices for all contents` };
     } else {
         const lines = inventoryLines(items);
-        const limit = Math.max(32, Math.min(600, budget - title.length - embed.description.length - 160));
-        embed.fields.push({ name: 'Contents', value: clip(lines.join('\n') || 'Empty', limit) });
+        embed.fields.push({ name: 'Contents', value: clip(lines.join('\n') || 'Empty', 600) });
     }
     return embed;
 }
 
-function widgetPayload(snapshot, embedLinks = true, inventories) {
+function embedSize(embed) {
+    return embed.title.length + (embed.description?.length || 0) + (embed.footer?.text.length || 0)
+        + embed.fields.reduce((size, field) => size + field.name.length + field.value.length, 0);
+}
+
+function plainField({ name, value }) {
+    return `**${name}**\n${value}`;
+}
+
+export function widgetPayload(snapshot, embedLinks = true, inventories) {
     const team = snapshot.team ?? [];
     const devices = snapshot.devices ?? [];
     const fields = [];
@@ -117,44 +131,76 @@ function widgetPayload(snapshot, embedLinks = true, inventories) {
     if (!snapshot.online) {
         fields.push({ name: '👥 Team', value: 'Team status is unavailable while Rust+ is disconnected.' });
         if (snapshot.lastSync) fields.push({ name: 'Last server update', value: `<t:${Math.floor(snapshot.lastSync / 1000)}:R>` });
-    } else if (team.length) {
-        fields.push({ name: `👥 Team · ${team.filter((member) => member.online).length}/${team.length} online`,
-            value: clip([...team].sort((a, b) => Number(b.online) - Number(a.online))
-                .map((member) => `${!member.online ? '⬛' : member.afk ? '💤' : '🟩'} ${member.paired ? '🔗 ' : ''}${label(member.name)}`
-                    + (member.alive === false ? ` 💀${member.killerName ? ` (${label(member.killerName)})` : ''}` : '')).join(' · '), 900) });
-    } else {
+    } else if (!team.length) {
         fields.push({ name: '👥 Team', value: 'No team members reported.' });
     }
+    const teamIndex = fields.length;
     const monitors = devices.filter((device) => device.kind === 'storage');
     monitors.sort((a, b) => Number(b.id === snapshot.mainTc?.id) - Number(a.id === snapshot.mainTc?.id));
     const favorites = devices.filter((device) => device.favorite && device.kind !== 'storage');
     const pictured = favorites.filter((device) => serverImage(device.image) || inventories && hasItemIcon(device.iconItemId)).slice(0, 8);
+    const shown = monitors.slice(0, 9 - pictured.length);
+    // Give remaining embed slots to the built-in Smart Switch and Smart Alarm thumbnails.
+    for (const device of favorites) {
+        if (pictured.length >= Math.min(8, 9 - shown.length)) break;
+        if (smartItemIcons[device.kind] && !pictured.includes(device)) pictured.push(device);
+    }
     const lines = favorites.filter((device) => !pictured.includes(device)).map((device) =>
         `${deviceEmoji(device)} ${label(device.name)}`);
-    if (lines.length) fields.push({ name: '⭐ Favorites', value: clip(lines.join('\n'), 550) });
-    const title = `${snapshot.online ? '🟢' : '⚫'} ${clip(label(snapshot.serverName || 'Rust server'), 200)}`;
+    if (lines.length) fields.push({ name: 'Favorites', value: clip(lines.join('\n'), 550) });
+    const title = `${snapshot.online ? '🟩' : '⬛'} ${clip(label(snapshot.serverName || 'Rust server'), 200)}`;
     const description = details.join(' · ');
     const summary = { title, ...(description && { description }), fields, color: snapshot.online ? 0x598465 : 0x777b80 };
     const logo = serverImage(snapshot.logoImage);
     if (logo) summary.thumbnail = { url: logo };
-    const shown = monitors.slice(0, 9 - pictured.length);
     // Reserve chosen thumbnails before inventory images use Discord's ten-attachment budget.
     if (inventories) for (const device of [...pictured, ...shown]) deviceImage(device, inventories);
     if (shown.length < monitors.length) summary.footer = { text: `Showing ${shown.length} of ${monitors.length} storage monitors · /rust devices for details` };
-    const summarySize = title.length + description.length + (summary.footer?.text.length || 0)
-        + fields.reduce((size, field) => size + field.name.length + field.value.length, 0);
     const favoriteEmbeds = pictured.map((device) => ({
-        title: `${deviceEmoji(device)} ${clip(label(device.name), 80)}`, description: '⭐',
+        title: `${deviceEmoji(device)} ${clip(label(device.name), 80)}`,
         thumbnail: { url: deviceImage(device, inventories) }, color: 0x7c7159, fields: [],
     }));
-    const favoritesSize = favoriteEmbeds.reduce((size, embed) => size + embed.title.length + embed.description.length, 0);
-    const budget = Math.floor((6000 - summarySize - favoritesSize) / Math.max(1, shown.length));
-    const embeds = [summary, ...shown.map((device) => storageEmbed(device, device.id === snapshot.mainTc?.id, budget, inventories)), ...favoriteEmbeds];
+    const embeds = [summary, ...shown.map((device) => storageEmbed(device, device.id === snapshot.mainTc?.id, inventories)), ...favoriteEmbeds];
+    const hasTeam = snapshot.online && team.length > 0;
     if (!embedLinks) {
-        const content = embeds.flatMap((embed) => [`**${embed.title}**`, embed.description,
-            ...embed.fields.map(({ name, value }) => `**${name}**\n${value}`), embed.footer?.text]).filter(Boolean).join('\n');
-        return { content: clip(content, 2000), embeds: [], allowedMentions: noMentions };
+        const header = [`**${title}**`, description, ...fields.slice(0, teamIndex).map(plainField)].filter(Boolean);
+        const deviceBlocks = [...fields.slice(teamIndex).map(plainField), ...embeds.slice(1).map((embed) =>
+            [`**${embed.title}**`, embed.description, ...embed.fields.map(plainField), embed.footer?.text].filter(Boolean).join('\n')),
+            summary.footer?.text].filter(Boolean);
+        const note = 'See `/rust devices` for more devices and their contents.';
+        let content = header.join('\n');
+        if (hasTeam) {
+            const budget = 2000 - content.length - 1 - (deviceBlocks.length ? note.length + 1 : 0);
+            content += '\n' + rosterText(team, snapshot.teamRoles, budget);
+        }
+        for (const [index, block] of deviceBlocks.entries()) {
+            const reserve = index + 1 < deviceBlocks.length ? note.length + 1 : 0;
+            if (content.length + 1 + block.length + reserve > 2000) {
+                content += '\n' + note;
+                break;
+            }
+            content += '\n' + block;
+        }
+        return { content, embeds: [], allowedMentions: noMentions };
     }
+    // A single description keeps Discord from inserting field headings between rows of teammates.
+    if (hasTeam) {
+        summary.description = [description, ...fields.splice(0, teamIndex).map(plainField)].filter(Boolean).join('\n\n');
+    }
+    // Inventory details are also available in /rust devices. Give a busy roster room first.
+    const contents = embeds.slice(1).flatMap((embed) => embed.fields);
+    const used = embeds.reduce((size, embed) => size + embedSize(embed), 0);
+    const otherText = used - contents.reduce((size, field) => size + field.value.length, 0);
+    const inventoryReserve = contents.reduce((size, field) => size + Math.min(32, field.value.length), 0);
+    let available = 6000 - otherText;
+    if (hasTeam) {
+        const budget = Math.min(4096 - summary.description.length, available - inventoryReserve) - 2;
+        const roster = '\n\n' + rosterText(team, snapshot.teamRoles, budget);
+        summary.description += roster;
+        available -= roster.length;
+    }
+    const perInventory = Math.floor(available / Math.max(1, contents.length));
+    for (const field of contents) field.value = clip(field.value, perInventory);
     return {
         content: null,
         embeds,
@@ -468,7 +514,7 @@ export class RustPlusDiscordService {
     }
 
     #settings(interaction, binding) {
-        const customId = (action) => `rust-settings:${interaction.user.id}:${binding.id}:${pairingKey(binding)}:${action}`;
+        const customId = (action) => settingsId(interaction.user.id, binding, action);
         const roles = this.client.guilds.cache.get(interaction.guildId)?.roles?.cache;
         const ids = (binding.alertRoleIds ?? []).filter((id) => id !== interaction.guildId && (!roles || roles.has(id)));
         const menu = new discord.RoleSelectMenuBuilder().setCustomId(customId('roles'))
@@ -476,9 +522,11 @@ export class RustPlusDiscordService {
         if (ids.length) menu.setDefaultRoles(ids);
         return { content: `**${label(binding.serverName || 'Rust server')}**\n🎮 ${label(binding.connectAddress || 'No game address set')}\n`
             + `Chat prefix: \`${label(binding.commandPrefix ?? '!')}\`\nDefault alert roles: ${ids.length ? ids.map((id) => `<@&${id}>`).join(' ') : 'None'}\n`
-            + 'The chat prefix and game address are shared with linked trackers. Alert roles apply only to this tracker.',
+            + 'Linked trackers share the game address, chat prefix and command aliases. Alert roles apply only to this tracker.',
             components: [new discord.ActionRowBuilder().addComponents(menu), new discord.ActionRowBuilder().addComponents(
-                new discord.ButtonBuilder().setCustomId(customId('edit')).setLabel('Edit address and chat prefix').setStyle(discord.ButtonStyle.Primary),
+                new discord.ButtonBuilder().setCustomId(customId('edit')).setLabel('Edit address and chat commands').setStyle(discord.ButtonStyle.Primary),
+                new discord.ButtonBuilder().setCustomId(customId('team')).setLabel('Team role groups').setStyle(discord.ButtonStyle.Secondary),
+                new discord.ButtonBuilder().setCustomId(customId('devices')).setLabel('Devices').setStyle(discord.ButtonStyle.Secondary),
             )], embeds: [], attachments: [], files: [] };
     }
 
@@ -495,7 +543,7 @@ export class RustPlusDiscordService {
     }
 
     async #settingsControl(interaction) {
-        const [type, viewer, id, key, action] = interaction.customId.split(':');
+        const [type, viewer, id, key, action, ...details] = interaction.customId.split(':');
         if (viewer !== interaction.user.id) throw new RustPlusError('permission', 'Open your own Rust menu to use these controls.');
         this.#requireAccess(interaction, type === 'rust-manage');
         if (type === 'rust-manage') {
@@ -520,13 +568,22 @@ export class RustPlusDiscordService {
             return;
         }
         let binding = this.#tracker(interaction, id, key);
+        if (action === 'team') return this.#teamRoleControl(interaction, binding, key, details);
+        if (action === 'devices' || action === 'back') {
+            await interaction.deferUpdate();
+            binding = this.#tracker(interaction, id, key);
+            const payload = action === 'devices' ? await this.#devices(interaction, binding) : this.#settings(interaction, binding);
+            return interaction.editReply({ ...payload, allowedMentions: noMentions });
+        }
         if (action === 'edit') {
-            const input = (name, text, value, max, required = true) => new discord.ActionRowBuilder().addComponents(
-                new discord.TextInputBuilder().setCustomId(name).setLabel(text).setStyle(discord.TextInputStyle.Short)
+            const input = (name, text, value, max, required = true, style = discord.TextInputStyle.Short) => new discord.ActionRowBuilder().addComponents(
+                new discord.TextInputBuilder().setCustomId(name).setLabel(text).setStyle(style)
                     .setValue(value || '').setMaxLength(max).setRequired(required));
+            const aliases = [...RUST_COMMANDS].map(name => `${name}: ${binding.commandAliases?.[name] || ''}`.trimEnd()).join('\n');
             const modal = new discord.ModalBuilder().setCustomId(interaction.customId.replace(/:edit$/, ':save')).setTitle('Edit server tracker')
                 .addComponents(input('address', 'Game address (host:port, optional)', binding.connectAddress, 300, false),
-                    input('prefix', 'In-game chat command prefix', binding.commandPrefix ?? '!', 16));
+                    input('prefix', 'In-game chat command prefix', binding.commandPrefix ?? '!', 16),
+                    input('aliases', 'Built-in aliases (e.g. time: время, часы)', aliases, 4000, false, discord.TextInputStyle.Paragraph));
             await interaction.showModal(modal);
             return;
         }
@@ -538,6 +595,7 @@ export class RustPlusDiscordService {
             await this.#validateRoles(interaction, changes.alertRoleIds);
         } else if (action === 'save') {
             changes = { connectAddress: interaction.fields.getTextInputValue('address').trim(), commandPrefix: interaction.fields.getTextInputValue('prefix').trim() };
+            if (interaction.fields.fields.has('aliases')) changes.commandAliases = interaction.fields.getTextInputValue('aliases');
         } else throw new RustPlusError('command', 'This action is unavailable.');
         this.#tracker(interaction, id, key);
         await this.rustPlus.editTracker(interaction.guildId, interaction.channelId, id, changes);
@@ -545,10 +603,67 @@ export class RustPlusDiscordService {
         await interaction.editReply({ ...this.#settings(interaction, binding), allowedMentions: noMentions });
     }
 
+    async #teamRoleControl(interaction, binding, key, [expectedKey, selected, action]) {
+        const { guildId, channelId } = interaction;
+        const settings = binding.teamRoles ?? defaultTeamRoles;
+        let index = selected === undefined ? (settings.groups.length ? 0 : -1) : Number(selected);
+        const current = () => this.#tracker(interaction, binding.id, key);
+        if (expectedKey) requireTeamRoleKey(settings, expectedKey);
+        if (!Number.isInteger(index) || index < -1 || index >= settings.groups.length) throw new RustPlusError('roles', 'Choose a team role group.');
+        const group = settings.groups[index];
+        if (action === 'warning' || action === 'appearance' && group) {
+            const id = interaction.customId.replace(/:[^:]+$/, ':save-' + action);
+            await interaction.showModal(teamRoleModal(action, id, settings, index));
+            return;
+        }
+        await interaction.deferUpdate();
+        let updated;
+        const groups = [...settings.groups];
+        const roles = this.client.guilds.cache.get(guildId)?.roles?.cache;
+        if (action === 'back') return interaction.editReply({ ...this.#settings(interaction, current()), allowedMentions: noMentions });
+        if (action === 'select') index = Number(interaction.values[0]);
+        else if (action === 'add') index = -1;
+        else if (action === 'save-warning') updated = { ...settings, warningEmoji: interaction.fields.getTextInputValue('emoji').trim() };
+        else if (action) {
+            if (action === 'roles') {
+                const roleIds = interaction.values;
+                await this.#validateRoles(interaction, roleIds, false);
+                if (!group) {
+                    index = groups.length;
+                    groups.push({ name: clip(roles?.get(roleIds[0])?.name || 'New group', 40), roleIds, emoji: '' });
+                } else groups[index] = { ...group, roleIds };
+            } else if (group && action === 'save-appearance') {
+                groups[index] = { ...group, name: interaction.fields.getTextInputValue('name').trim(), emoji: interaction.fields.getTextInputValue('emoji').trim() };
+            } else if (group && action === 'separate') groups[index] = { ...group, separate: !group.separate };
+            else if (group && action === 'remove') {
+                groups.splice(index, 1);
+                index = Math.min(index, groups.length - 1);
+            } else if (group && (action === 'up' && index > 0 || action === 'down' && index + 1 < groups.length)) {
+                const target = index + (action === 'up' ? -1 : 1);
+                [groups[target], groups[index]] = [group, groups[target]];
+                index = target;
+            } else throw new RustPlusError('roles', 'Choose an available team role action.');
+            updated = { ...settings, groups };
+        }
+        binding = current();
+        if (updated) {
+            this.rustPlus.setTeamRoles(guildId, channelId, binding.id, updated, expectedKey);
+            binding = current();
+        }
+        const latest = binding.teamRoles ?? defaultTeamRoles;
+        if (!updated && expectedKey) requireTeamRoleKey(latest, expectedKey);
+        const prefix = `rust-settings:${interaction.user.id}:${binding.id}:${key}:team:${teamRoleKey(latest)}:${index}:`;
+        const panel = teamRolePanel(latest, index, action => prefix + action, roles);
+        await interaction.editReply({ ...panel, allowedMentions: noMentions });
+    }
+
     async #devices(interaction, binding, id, page = 0, inventoryPage = 0, notice = '') {
         this.#requireAccess(interaction);
+        const settings = new discord.ButtonBuilder().setCustomId(settingsId(interaction.user.id, binding, 'back'))
+            .setLabel('Tracker settings').setStyle(discord.ButtonStyle.Secondary);
         const devices = binding.devices || [];
-        if (!devices.length) return { content: notice || 'Pair a device in Rust to add it here.', components: [], embeds: [], attachments: [], files: [] };
+        if (!devices.length) return { content: notice || 'Pair a device in Rust to add it here.',
+            components: [new discord.ActionRowBuilder().addComponents(settings)], embeds: [], attachments: [], files: [] };
         const selected = id ? devices.find((device) => device.id === id) : null;
         if (id && !selected) throw new RustPlusError('device', 'That device is no longer paired with this channel.');
         if (selected) page = Math.floor(devices.indexOf(selected) / 25);
@@ -561,26 +676,28 @@ export class RustPlusDiscordService {
             `rust-device:${interaction.user.id}:${binding.id}:${key}:${action}:${device}:${index}`;
         const button = (action, text, style = discord.ButtonStyle.Secondary, device, index) =>
             new discord.ButtonBuilder().setCustomId(controlId(action, device, index)).setLabel(text).setStyle(style);
+        const snapshot = this.rustPlus.getSnapshot(interaction.guildId, interaction.channelId, binding.id);
+        const readings = new Map(snapshot?.devices.map(device => [device.id, device]));
         const menu = new discord.StringSelectMenuBuilder().setCustomId(controlId('select'))
             .setPlaceholder(`Choose a device${pages > 1 ? ` · ${page + 1}/${pages}` : ''}`)
             .addOptions(devices.slice(page * 25, (page + 1) * 25).map((device) => ({
-                label: clip(device.name, 100), value: device.id, emoji: device.favorite ? '⭐' : kindIcons[device.kind],
+                label: clip((device.favorite ? '⭐ ' : '') + device.name, 100), value: device.id, emoji: deviceEmoji(readings.get(device.id) ?? device),
                 description: `${kindNames[device.kind] || 'Device'} · ${device.id}`, default: device.id === current.id,
             })));
         const components = [new discord.ActionRowBuilder().addComponents(menu)];
-        const snapshot = this.rustPlus.getSnapshot(interaction.guildId, interaction.channelId, binding.id);
-        const reading = snapshot?.devices.find((device) => device.id === current.id);
+        const reading = readings.get(current.id);
         const alerts = supportsDeviceAlerts(current);
         const notifications = current.notifications;
         const main = current.id === binding.mainTcId;
-        const rows = reading?.storage ? inventoryLines(reading.storage.items, true) : [];
+        const commands = commandAliases(current.alias).map(alias => prefix.includes('`') ? label(prefix + alias) : discord.inlineCode(prefix + alias));
+        const rows = inventoryLines(reading?.storage?.items ?? [], true);
         const inventoryPages = Math.max(1, Math.ceil(rows.length / 8));
         inventoryPage = Math.max(0, Math.min(inventoryPage, inventoryPages - 1));
         const details = [notice, binding.serverName ? `**${label(binding.serverName)}**` : '',
-            `${deviceEmoji(reading)} **${label(current.name)}** · ${kindNames[current.kind]} · ID ${current.id}`,
-            `${current.favorite ? '⭐ Favorite' : '☆ Not a favorite'}${alerts ? ` · ${notifications ? '🔔 Notifications on' : '🔕 Notifications off'}` : ''}`,
+            `${deviceEmoji(reading ?? current)} **${label(current.name)}**${current.favorite ? ' ⭐' : ''}${alerts ? (notifications ? ' 🔔' : ' 🔕') : ''}`
+                + `${current.name === kindNames[current.kind] ? '' : ' · ' + kindNames[current.kind]} · ID ${current.id}`,
             main ? '🏠 Main TC' : '',
-            current.alias ? `In game, \`${label(prefix + current.alias)}\` ${current.kind === 'switch' && current.action === 'toggle' ? 'turns this switch on/off' : 'shows its status'}.` : 'No in-game command assigned.',
+            commands.length ? `${current.action === 'toggle' ? 'Toggle' : 'Status'} · ${commands.join(', ')}` : '',
             reading?.storage?.isCupboard ? upkeepText(reading.storage) : '',
             reading?.storage?.capacity && !rows.length ? 'Contents: empty' : '',
             ...rows.slice(inventoryPage * 8, (inventoryPage + 1) * 8),
@@ -588,7 +705,7 @@ export class RustPlusDiscordService {
         ].filter(Boolean);
         components.push(new discord.ActionRowBuilder().addComponents(
             button('edit', 'Edit', discord.ButtonStyle.Primary),
-            button('favorite', current.favorite ? '★ Unfavorite' : '☆ Favorite'),
+            button('favorite', current.favorite ? 'Unfavorite' : 'Favorite'),
             button('icon', 'Choose icon'),
             ...(alerts ? [button('notifications', notifications ? 'Mute alerts' : 'Enable alerts')] : []),
             button('remove', 'Remove', discord.ButtonStyle.Danger),
@@ -598,7 +715,7 @@ export class RustPlusDiscordService {
                 button('on', 'Turn on', discord.ButtonStyle.Success).setDisabled(!reading?.available || reading.active === true),
                 button('off', 'Turn off', discord.ButtonStyle.Secondary).setDisabled(!reading?.available || reading.active === false),
             ];
-            if (current.alias) switches.push(button('mode', current.action === 'toggle' ? 'Make chat command read-only' : 'Let chat command control switch'));
+            if (commands.length) switches.push(button('mode', current.action === 'toggle' ? 'Use status commands' : 'Use toggle commands'));
             components.push(new discord.ActionRowBuilder().addComponents(switches));
         }
         const navigation = [];
@@ -611,19 +728,23 @@ export class RustPlusDiscordService {
             button('page', 'Next devices', undefined, '-', page + 1).setDisabled(page === pages - 1),
         );
         if (navigation.length) components.push(new discord.ActionRowBuilder().addComponents(navigation));
-        const actions = [];
+        const actions = [settings];
         if (alerts) actions.push(button('roles', 'Alert roles'));
         if (current.kind === 'storage' && (current.isCupboard || reading?.storage?.isCupboard || main)) {
-            actions.unshift(button('main-tc', main ? 'Set as main TC / unmute' : 'Set as main TC'));
+            actions.unshift(button('main-tc', 'Set as main TC').setDisabled(main));
         }
-        if (actions.length) components.push(new discord.ActionRowBuilder().addComponents(actions));
+        components.push(new discord.ActionRowBuilder().addComponents(actions));
         const embeds = [], files = [];
         let content = clip(details.join('\n'), 2000);
-        if (hasItemIcon(current.iconItemId) && interaction.appPermissions?.has([discord.PermissionFlagsBits.EmbedLinks, discord.PermissionFlagsBits.AttachFiles])) {
-            const name = `icon-${current.iconItemId}.png`;
-            files.push({ name, attachment: await itemIconImage(current.iconItemId) });
-            embeds.push({ description: content, thumbnail: { url: 'attachment://' + name } });
-            content = null;
+        if (interaction.appPermissions?.has(discord.PermissionFlagsBits.EmbedLinks)) {
+            const icons = [];
+            const fallback = current.kind === 'storage' ? storageImage(main || current.isCupboard || reading?.storage?.isCupboard, reading?.storage) : undefined;
+            const thumbnail = deviceImage(current, interaction.appPermissions.has(discord.PermissionFlagsBits.AttachFiles) ? icons : undefined, fallback);
+            if (thumbnail) {
+                for (const { name, iconItemId } of icons) files.push({ name, attachment: await itemIconImage(iconItemId) });
+                embeds.push({ description: content, thumbnail: { url: thumbnail } });
+                content = null;
+            }
         }
         this.#tracker(interaction, binding.id, key);
         return { content, components, embeds, attachments: [], files };
@@ -698,7 +819,7 @@ export class RustPlusDiscordService {
             if (searching) modal.addComponents(input('query', 'Item name or item ID (empty for all)', '', 80));
             else modal.addComponents(
                 input('name', 'Device name', device.name, 80, true),
-                input('alias', 'Chat command (no prefix; empty to clear)', device.alias, 32),
+                input('alias', 'Chat commands (comma-separated, no prefix)', device.alias, MAX_DEVICE_ALIASES_LENGTH),
                 input('image', 'Custom image HTTPS URL (optional)', device.image, 2048),
             );
             await interaction.showModal(modal);
@@ -752,8 +873,10 @@ export class RustPlusDiscordService {
         } else if (action === 'on' || action === 'off') {
             await this.rustPlus.setSwitch(guildId, channelId, trackerId, id, action === 'on', interaction.user.id);
         } else if (action === 'main-tc') {
-            await this.rustPlus.selectTc(guildId, channelId, trackerId, id);
-            notice = 'Main TC updated and its alerts enabled.';
+            if (binding.mainTcId !== id) {
+                await this.rustPlus.selectTc(guildId, channelId, trackerId, id);
+                notice = 'Main TC updated and its alerts enabled.';
+            }
         } else {
             let changes;
             if (action === 'favorite') changes = { favorite: !device.favorite };

@@ -55,7 +55,7 @@ export class SteamRoles {
     async edit(ticket, revision, publish) {
         await inOrder(this.panels, ticket.id, async () => {
             if (this.ticket(ticket.guildId, ticket.id).revision !== revision) {
-                throw new SteamTicketError('This panel has changed. Open /steam edit again.');
+                throw new SteamTicketError('This panel has changed. Run /steam ticket and select it to edit again.');
             }
             await publish();
             this.ticket(ticket.guildId, ticket.id);
@@ -88,7 +88,7 @@ export class SteamRoles {
         }
         if (this.joining.has(userId)) throw new SteamTicketError('Your Steam check is already in progress.');
         const remaining = (this.cooldowns.get(userId) ?? 0) - now;
-        if (remaining > 0) throw new SteamTicketError(`Try Join again in ${Math.ceil(remaining / 1000)} seconds.`);
+        if (remaining > 0) throw new SteamTicketError(`Try again in ${Math.ceil(remaining / 1000)} seconds.`);
     }
 
     async #checkBan(steamId) {

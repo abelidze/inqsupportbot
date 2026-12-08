@@ -146,11 +146,12 @@ export class RustPlusTeamClient extends EventEmitter {
                 if (broadcast.teamMessage && source !== this.primary) return;
                 this.emit('broadcast', broadcast);
             });
-            relay.on('disconnected', () => {
+            relay.on('disconnected', code => {
+                const wasVerified = source.verified;
                 source.verified = false;
                 if (this.primary === source) this.primary = null;
-                // A failed player connection must not disconnect every linked tracker.
-                if (!this.closed && this.sources.get(player.steamId) === source) this.emit('sourceDisconnected', player.steamId);
+                // A failed handshake is handled by the pending request and its normal retry delay.
+                if (wasVerified && !this.closed && this.sources.get(player.steamId) === source) this.emit('sourceDisconnected', player.steamId, code);
             });
         }
         if (source.connecting) return source.connecting;

@@ -1,20 +1,18 @@
 import { fileURLToPath } from 'node:url';
 import Jimp from 'jimp';
-import catalog from '../assets/rust-items/items.json' with { type: 'json' };
+import catalog from '../assets/items.json' with { type: 'json' };
 
 const itemsById = new Map(catalog.map(([id, name, description, icon = true], index) => [id, { name, description, icon: icon ? index : -1 }]));
-const tileSize = 32;
-const cellWidth = 190;
-const cellHeight = 38;
+const atlasColumns = 40;
 const quantity = new Intl.NumberFormat('en-US');
-let graphics;
+let graphicsPromise;
 
 function loadGraphics() {
-    graphics ??= Promise.all([
-        Jimp.read(fileURLToPath(new URL('../assets/rust-items/icons.png', import.meta.url))),
-        Jimp.loadFont(Jimp.FONT_SANS_16_WHITE),
-    ]);
-    return graphics;
+    graphicsPromise ??= Promise.all([
+        Jimp.read(fileURLToPath(new URL('../assets/icons.png', import.meta.url))),
+        Jimp.loadFont(Jimp.FONT_SANS_32_WHITE),
+    ]).then(([atlas, font]) => ({ atlas, font, tileSize: atlas.bitmap.width / atlasColumns }));
+    return graphicsPromise;
 }
 
 export function hasItemIcon(id) {
@@ -31,32 +29,43 @@ export function searchItemIcons(query = '', page = 0) {
         page, pages, total: matches.length };
 }
 
-function iconTile(atlas, id) {
-    const index = itemsById.get(id).icon;
-    const x = index * tileSize % atlas.bitmap.width;
-    const y = Math.floor(index * tileSize / atlas.bitmap.width) * tileSize;
-    return new Jimp(tileSize, tileSize, 0).blit(atlas, 0, 0, x, y, tileSize, tileSize);
+function iconTile({ atlas, tileSize }, id) {
+    const index = itemsById.get(id)?.icon ?? -1;
+    if (index < 0) return null;
+    const x = index % atlasColumns * tileSize;
+    const y = Math.floor(index / atlasColumns) * tileSize;
+    const tile = new Jimp(tileSize, tileSize, 0);
+    // Copy RGBA pixels as-is so translucent edges work on every Discord theme.
+    const rowBytes = tileSize * 4;
+    for (let row = 0; row < tileSize; row++) {
+        const start = atlas.getPixelIndex(x, y + row);
+        atlas.bitmap.data.copy(tile.bitmap.data, row * rowBytes, start, start + rowBytes);
+    }
+    return tile;
 }
 
 export async function itemIconImage(id) {
     if (!hasItemIcon(id)) return null;
-    const [atlas] = await loadGraphics();
-    return iconTile(atlas, id).resize(64, 64, Jimp.RESIZE_BILINEAR).getBufferAsync(Jimp.MIME_PNG);
+    const graphics = await loadGraphics();
+    return iconTile(graphics, id).getBufferAsync(Jimp.MIME_PNG);
 }
 
 export async function itemIconPickerImage(items) {
     const visible = items.slice(0, 25);
     if (!visible.length) return null;
-    const [atlas, font] = await loadGraphics();
+    const graphics = await loadGraphics();
+    const { font, tileSize } = graphics;
     const columns = Math.min(visible.length, 5);
-    const size = 88;
-    const image = new Jimp(columns * size, Math.ceil(visible.length / columns) * size, 0x292b2fff);
+    const cellWidth = tileSize + 32;
+    const cellHeight = tileSize + 46;
+    const image = new Jimp(columns * cellWidth, Math.ceil(visible.length / columns) * cellHeight, 0x292b2fff);
     visible.forEach((item, index) => {
-        const x = index % columns * size;
-        const y = Math.floor(index / columns) * size;
-        if (hasItemIcon(item.id)) image.blit(iconTile(atlas, item.id).resize(48, 48, Jimp.RESIZE_BILINEAR), x + 20, y + 4);
+        const x = index % columns * cellWidth;
+        const y = Math.floor(index / columns) * cellHeight;
+        const icon = iconTile(graphics, item.id);
+        if (icon) image.composite(icon, x + 16, y + 4);
         const number = String(index + 1);
-        image.print(font, x + (size - Jimp.measureText(font, number)) / 2, y + 56, number);
+        image.print(font, x + (cellWidth - Jimp.measureText(font, number)) / 2, y + tileSize + 4, number);
     });
     return image.getBufferAsync(Jimp.MIME_PNG);
 }
@@ -76,7 +85,12 @@ export function inventoryLines(items, describe = false) {
 
 // A local sprite sheet keeps the widget usable without a game install or an item API on the bot host.
 export async function inventoryImage(items) {
-    const [atlas, font] = await loadGraphics();
+    if (!items.length) return null;
+    const graphics = await loadGraphics();
+    const { tileSize, font } = graphics;
+    const cellWidth = tileSize + 320;
+    const cellHeight = tileSize + 8;
+    const textLeft = tileSize + 14;
     const columns = Math.min(items.length, 2);
     const image = new Jimp(columns * cellWidth, Math.ceil(items.length / columns) * cellHeight, 0x292b2fff);
     const cell = new Jimp(cellWidth - 2, cellHeight - 2, 0x35373aff);
@@ -84,22 +98,17 @@ export async function inventoryImage(items) {
         const x = i % columns * cellWidth;
         const y = Math.floor(i / columns) * cellHeight;
         image.blit(cell, x, y);
-        const index = itemsById.get(item.itemId)?.icon ?? -1;
-        if (index === -1) {
-            image.print(font, x + 13, y + 12, '?');
-        } else {
-            const sx = index * tileSize % atlas.bitmap.width;
-            const sy = Math.floor(index * tileSize / atlas.bitmap.width) * tileSize;
-            image.blit(atlas, x + 5, y + 4, sx, sy, tileSize, tileSize);
-        }
+        const icon = iconTile(graphics, item.itemId);
+        if (icon) image.composite(icon, x + 4, y + 4);
+        else image.print(font, x + 4 + (tileSize - Jimp.measureText(font, '?')) / 2, y + (cellHeight - font.common.lineHeight) / 2, '?');
         let name = itemLabel(item);
-        const maxWidth = cellWidth - 52;
+        const maxWidth = cellWidth - textLeft - 8;
         if (Jimp.measureText(font, name) > maxWidth) {
             while (name && Jimp.measureText(font, name + '...') > maxWidth) name = name.slice(0, -1);
             name += '...';
         }
-        image.print(font, x + 43, y, name);
-        image.print(font, x + 43, y + 19, '× ' + quantity.format(item.quantity));
+        image.print(font, x + textLeft, y + 2, name);
+        image.print(font, x + textLeft, y + 42, '× ' + quantity.format(item.quantity));
     });
     return image.getBufferAsync(Jimp.MIME_PNG);
 }

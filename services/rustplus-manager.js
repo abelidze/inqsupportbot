@@ -1,15 +1,18 @@
 ﻿import { createHash, randomBytes } from 'node:crypto';
 import discord from 'discord.js';
 import Enmap from 'enmap';
+import storage from '../storage.js';
 import { RustPlusError } from '../api/rustplus.js';
 import { hasRustAccess } from '../api/rustplus-access.js';
 import { inspectRustPlusPairing } from '../api/rustplus-team.js';
-import { ENTITY_TYPES, parseEntityId, parseGameAddress, updateRustPlusDevice, validateAlertRoleIds } from '../api/rustplus-pairing.js';
+import { ENTITY_TYPES, parseBuiltinAliases, parseEntityId, parseGameAddress, updateRustPlusDevice, validateAlertRoleIds } from '../api/rustplus-pairing.js';
 import { completeRustPlusLogin, listenRustPlusPairings, renewRustPlusLogin, subscribeRustPlusServer } from '../api/rustplus-login.js';
 import { RustPlusLoginBrowser } from '../api/rustplus-browser.js';
 import { RustPlusSession } from './rustplus.js';
 import { RustPlusDiscordService } from './rustplus-discord.js';
 import { RustPlusLoginWeb } from './rustplus-login-web.js';
+import { RustPlusTeamRoles } from './rustplus-team-roles.js';
+import { requireTeamRoleKey, validateTeamRoles } from './rustplus-role-settings.js';
 
 const PAIR_WINDOW = 10 * 60_000;
 const LOGIN_WINDOW = 10 * 60_000;
@@ -21,14 +24,15 @@ const memberIds = team => (team?.members ?? []).map(member => member.steamId?.to
 const legacyId = value => createHash('sha256').update(value).digest('hex').slice(0, 12);
 
 export class RustPlusService {
-    constructor({ config, discordClient, store, login = completeRustPlusLogin,
+    constructor({ config, discordClient, login = completeRustPlusLogin,
         publicUrl = process.env.RUSTPLUS_PUBLIC_URL || config.RUSTPLUS?.publicUrl || 'http://localhost:9090',
         createLoginBrowser = () => new RustPlusLoginBrowser(), listen = listenRustPlusPairings,
         renew = renewRustPlusLogin, subscribe = subscribeRustPlusServer, inspect = inspectRustPlusPairing, authorize,
         createSession = options => new RustPlusSession(options) }) {
         this.settings = config.RUSTPLUS ?? {};
         this.client = discordClient;
-        this.store = store ?? new Enmap({ name: 'rustplus' });
+        this.store = storage.rustplus;
+        this.teamRoles = new RustPlusTeamRoles(storage.steamProfiles, guildId => this.#updateRoleWidgets(guildId));
         this.ui = new RustPlusDiscordService({ discordClient, rustPlus: this });
         Object.assign(this, { login, publicUrl, createLoginBrowser, listen, renew, subscribe, inspect, authorize, createSession });
         if (publicUrl) {
@@ -47,13 +51,24 @@ export class RustPlusService {
             for (const tracker of this.trackers.values()) if (tracker.channelId === channel.id) this.#removeTracker(tracker.id);
             for (const [id, pending] of this.pending) if (pending.channelId === channel.id) this.#clearPending(id);
         };
-        this.onMemberUpdate = (previous, member = previous) => {
-            this.#invalidateAccess(member.guild.id, member.id);
-            void this.#refreshAccess(member.guild.id);
+        this.onMemberUpdate = (previous, member) => {
+            const guild = member.guild;
+            const before = previous.roles.cache, after = member.roles.cache;
+            if (!previous.partial && !member.partial && before.equals(after)) return;
+            this.#updateRoleWidgets(guild.id, id => before.has(id) !== after.has(id));
+            this.#memberAccess(guild, member.id, member);
         };
-        this.onRoleUpdate = (previous, role = previous) => {
-            this.#invalidateAccess(role.guild.id);
-            void this.#refreshAccess(role.guild.id);
+        this.onMemberRemove = member => {
+            this.#memberAccess(member.guild, member.id, null);
+            this.#updateRoleWidgets(member.guild.id, id => member.roles.cache.has(id));
+        };
+        this.onRoleUpdate = (previous, role) => {
+            const guild = previous.guild;
+            if (!role) this.#updateRoleWidgets(guild.id, id => id === previous.id);
+            const admin = discord.PermissionFlagsBits.Administrator;
+            if (role ? previous.permissions.has(admin) === role.permissions.has(admin)
+                : !previous.permissions.has(admin) && !this.getAccessRoleIds(guild.id).includes(previous.id)) return;
+            this.#updateGuildAccess(guild);
         };
     }
 
@@ -65,7 +80,7 @@ export class RustPlusService {
         this.client.on(discord.Events.ChannelDelete, this.onChannelDelete);
         this.client.on(discord.Events.ThreadDelete, this.onChannelDelete);
         this.client.on(discord.Events.GuildMemberUpdate, this.onMemberUpdate);
-        this.client.on(discord.Events.GuildMemberRemove, this.onMemberUpdate);
+        this.client.on(discord.Events.GuildMemberRemove, this.onMemberRemove);
         this.client.on(discord.Events.GuildRoleUpdate, this.onRoleUpdate);
         this.client.on(discord.Events.GuildRoleDelete, this.onRoleUpdate);
         if (this.client.isReady()) this.#restore();
@@ -173,7 +188,7 @@ export class RustPlusService {
         this.client.off(discord.Events.ChannelDelete, this.onChannelDelete);
         this.client.off(discord.Events.ThreadDelete, this.onChannelDelete);
         this.client.off(discord.Events.GuildMemberUpdate, this.onMemberUpdate);
-        this.client.off(discord.Events.GuildMemberRemove, this.onMemberUpdate);
+        this.client.off(discord.Events.GuildMemberRemove, this.onMemberRemove);
         this.client.off(discord.Events.GuildRoleUpdate, this.onRoleUpdate);
         this.client.off(discord.Events.GuildRoleDelete, this.onRoleUpdate);
         for (const listener of this.listeners.values()) listener.stop();
@@ -192,14 +207,42 @@ export class RustPlusService {
         const roleIds = validateAlertRoleIds(ids);
         if (roleIds.includes(guildId)) fail('Choose specific roles instead of @everyone.');
         this.store.set(`access/${guildId}`, { roleIds });
-        this.#invalidateAccess(guildId);
+        const guild = this.client.guilds.cache.get(guildId);
+        if (guild) this.#updateGuildAccess(guild);
+        else this.#invalidateAccess(guildId);
         await this.#refreshAccess(guildId);
     }
 
     #invalidateAccess(guildId, userId) {
         for (const key of this.access.keys()) if (key.startsWith(`${guildId}/`) && (!userId || key === `${guildId}/${userId}`)) this.access.delete(key);
+        this.#syncAccessSessions(guildId, userId);
+    }
+
+    #syncAccessSessions(guildId, userId) {
         for (const server of this.servers.values()) if (server.members.some(member => (!userId || member.userId === userId) && member.guildIds.includes(guildId))) {
             this.#syncSession(server.id);
+        }
+    }
+
+    #memberAccess(guild, userId, member) {
+        const key = `${guild.id}/${userId}`;
+        const previous = this.access.get(key);
+        if (!previous) return;
+        // A removal is definitive. For partial members, suspend access until a fresh lookup completes.
+        const lookup = member !== null && (!member || member.partial || this.authorize);
+        const allowed = Boolean(member && !lookup && hasRustAccess(member.permissions, member.roles, this.getAccessRoleIds(guild.id)));
+        if (!lookup && !previous.pending && previous.allowed === allowed) return;
+        this.access.set(key, { allowed });
+        if (previous.allowed !== allowed) this.#syncAccessSessions(guild.id, userId);
+        if (lookup) void this.hasAccess(guild.id, userId).then(granted => {
+            if (granted) this.#syncAccessSessions(guild.id, userId);
+        });
+    }
+
+    #updateGuildAccess(guild) {
+        for (const key of this.access.keys()) {
+            const [guildId, userId] = key.split('/');
+            if (guildId === guild.id) this.#memberAccess(guild, userId, guild.members.cache.get(userId));
         }
     }
 
@@ -803,7 +846,7 @@ export class RustPlusService {
         const server = this.servers.get(tracker.serverId);
         if (!server) return null;
         return { ...tracker, name: server.name, serverName: server.name, relayServerId: server.relayServerId,
-            commandPrefix: server.commandPrefix, connectAddress: server.connectAddress, mainTcId: server.mainTcId,
+            commandPrefix: server.commandPrefix, commandAliases: server.commandAliases, connectAddress: server.connectAddress, mainTcId: server.mainTcId,
             wipeTime: server.wipeTime, pairedAt: server.pairedAt,
             members: server.members.map(({ userId, steamId }) => ({ userId, steamId })),
             devices: server.devices.map(device => this.#deviceView(tracker, device)) };
@@ -816,11 +859,19 @@ export class RustPlusService {
         if (!snapshot) return { status: 'login_required', serverName: tracker.name, devices: tracker.devices, team: [], mainTc: null };
         const settings = new Map(tracker.devices.map(device => [device.id, device]));
         const devices = snapshot.devices.map(device => ({ ...device, ...settings.get(device.id) }));
-        return { ...snapshot, devices, mainTc: devices.find(device => device.id === tracker.mainTcId) ?? null };
+        const paired = tracker.members.filter(member => this.accounts.get(accountKey(member.userId))?.steamId === member.steamId);
+        const team = this.teamRoles.decorate(snapshot.team, this.client.guilds.cache.get(guildId), tracker.teamRoles, paired);
+        return { ...snapshot, team, teamRoles: tracker.teamRoles, devices, mainTc: devices.find(device => device.id === tracker.mainTcId) ?? null };
     }
 
     #updateServerWidgets(serverId) {
         for (const tracker of this.trackers.values()) if (tracker.serverId === serverId) this.#updateWidget(tracker.id);
+    }
+
+    #updateRoleWidgets(guildId, roleChanged = () => true) {
+        for (const tracker of this.trackers.values()) {
+            if (tracker.guildId === guildId && tracker.teamRoles?.groups.some(group => group.roleIds.some(roleChanged))) this.#updateWidget(tracker.id);
+        }
     }
 
     #updateWidget(trackerId) {
@@ -866,6 +917,7 @@ export class RustPlusService {
     editTracker(guildId, channelId, trackerId, changes) {
         const { tracker, server } = this.#tracker(guildId, channelId, trackerId);
         const updated = { ...server };
+        if (changes.commandAliases !== undefined) updated.commandAliases = parseBuiltinAliases(changes.commandAliases, server.devices);
         if (changes.commandPrefix !== undefined) {
             const value = changes.commandPrefix;
             if (typeof value !== 'string' || !value || value.length > 16 || /\s/u.test(value)) fail('Choose a command prefix of 1 to 16 characters without spaces.');
@@ -883,6 +935,12 @@ export class RustPlusService {
             this.#saveTracker({ ...tracker, alertRoleIds });
         }
         this.#saveServer(updated);
+    }
+
+    setTeamRoles(guildId, channelId, trackerId, settings, expectedKey) {
+        const { tracker } = this.#tracker(guildId, channelId, trackerId);
+        requireTeamRoleKey(tracker.teamRoles, expectedKey);
+        this.#saveTracker({ ...tracker, teamRoles: validateTeamRoles(settings, guildId) });
     }
 
     #unmute(serverId, deviceId, trackerId) {
@@ -921,7 +979,7 @@ export class RustPlusService {
 
     editDevice(guildId, channelId, trackerId, id, changes) {
         const { tracker, server, device } = this.#device(guildId, channelId, trackerId, id);
-        const updated = updateRustPlusDevice(this.#deviceView(tracker, device), changes, server.devices);
+        const updated = updateRustPlusDevice(this.#deviceView(tracker, device), changes, server.devices, server.commandAliases);
         if (updated.alertRoleIds?.includes(guildId)) fail('Choose specific roles instead of @everyone.');
         const { notifications, alertRoleIds, ...shared } = updated;
         if (changes.notifications !== undefined || changes.alertRoleIds !== undefined) this.#saveTracker({ ...tracker,

@@ -27,6 +27,7 @@
         "cheerio": "^1.1.2",
         "cookie": "^0.3.1",
         "dialogflow": "^1.2.0",
+        "discord-emoji": "2.5.3",
         "discord.js": "^14.21.0",
         "enmap": "^6.1.3",
         "http_ece": "^1.2.1",

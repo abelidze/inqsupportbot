@@ -1,9 +1,10 @@
 import { isIP } from 'node:net';
 import { RustPlusError } from './rustplus.js';
-import itemCatalog from '../assets/rust-items/items.json' with { type: 'json' };
+import itemCatalog from '../assets/items.json' with { type: 'json' };
 
 const MAX_ENTITY_ID = (1n << 64n) - 1n;
 export const RUST_COMMANDS = new Set(['time', 'pop', 'online', 'upkeep', 'connect', 'timer', 'help']);
+export const MAX_DEVICE_ALIASES_LENGTH = 256;
 const ITEM_ICONS = new Set(itemCatalog.filter(([, , , icon = true]) => icon).map(([id]) => id));
 export const ENTITY_TYPES = { switch: 1, alarm: 2, storage: 3 };
 
@@ -55,15 +56,52 @@ export function parseRustPlusAuthToken(authToken, expectedSteamId) {
     return { authToken, expiresAt, steamId };
 }
 
-export function updateRustPlusDevice(device, changes, devices) {
+export function commandAliases(value) {
+    return [...new Set((value ?? '').split(',').map(name => name.trim().normalize('NFC').toLowerCase()).filter(Boolean))];
+}
+
+function usedCommands(devices, builtinAliases = {}) {
+    const used = new Set(RUST_COMMANDS);
+    for (const value of [...devices.map(device => device.alias), ...Object.values(builtinAliases)]) {
+        for (const alias of commandAliases(value)) used.add(alias);
+    }
+    return used;
+}
+
+function validateAliases(value, used) {
+    if (typeof value !== 'string') throw new RustPlusError('alias', 'Enter comma-separated command names.');
+    const aliases = commandAliases(value);
+    const result = aliases.join(', ');
+    if (result.length > MAX_DEVICE_ALIASES_LENGTH) throw new RustPlusError('alias', 'Use up to 256 characters per alias list.');
+    for (const alias of aliases) {
+        if (!/^[a-zа-яё0-9][a-zа-яё0-9_-]{0,31}$/u.test(alias)) {
+            throw new RustPlusError('alias', 'Use up to 32 English or Russian letters, digits, underscores or hyphens per command. Start with a letter or digit.');
+        }
+        if (used.has(alias)) throw new RustPlusError('alias', `The command "${alias}" is already in use. Choose a different alias.`);
+        used.add(alias);
+    }
+    return result;
+}
+
+export function parseBuiltinAliases(value, devices) {
+    const used = usedCommands(devices);
+    const result = {};
+    for (const line of value.split('\n').map(line => line.trim()).filter(Boolean)) {
+        const match = /^([a-z]+)\s*:(.*)$/i.exec(line);
+        const command = match?.[1].toLowerCase();
+        if (!RUST_COMMANDS.has(command) || Object.hasOwn(result, command)) {
+            throw new RustPlusError('alias', 'Use one line per built-in command, for example "time: время, часы".');
+        }
+        result[command] = validateAliases(match[2], used);
+    }
+    return result;
+}
+
+export function updateRustPlusDevice(device, changes, devices, builtinAliases) {
     const name = (changes.name ?? device.name).trim();
-    const alias = (changes.alias ?? device.alias).trim().toLowerCase();
+    const alias = validateAliases(changes.alias ?? device.alias ?? '', usedCommands(devices.filter(other => other.id !== device.id), builtinAliases));
     const action = changes.action ?? device.action;
     if (!name || name.length > 80) throw new RustPlusError('name', 'Use a device name between 1 and 80 characters.');
-    if (alias && (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(alias) || RUST_COMMANDS.has(alias)
-        || devices.some((other) => other.id !== device.id && other.alias === alias))) {
-        throw new RustPlusError('alias', 'Choose a unique command name of up to 32 letters, digits, underscores or hyphens. Built-in names are reserved.');
-    }
     if (action !== 'status' && (action !== 'toggle' || device.kind !== 'switch')) {
         throw new RustPlusError('action', 'Only a Smart Switch supports a toggle command.');
     }

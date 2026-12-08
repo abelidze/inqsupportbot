@@ -1,6 +1,6 @@
 import discord from 'discord.js';
 import shortid from 'shortid';
-import storage from '../storage.js'
+import storage from '../storage.js';
 import { sleep } from '../utils.js';
 import { SteamTicketService } from './steam-tickets.js';
 

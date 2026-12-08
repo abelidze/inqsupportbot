@@ -84,10 +84,10 @@ export class RustPlusClient extends EventEmitter {
                     this.#onMessage(data);
                 }
             });
-            socket.once('close', () => {
+            socket.once('close', code => {
                 this.#cancelRequests();
                 reject(offline());
-                this.emit('disconnected');
+                this.emit('disconnected', code);
             });
         });
     }
