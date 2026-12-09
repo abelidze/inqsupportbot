@@ -1,7 +1,7 @@
-About InqSupportBot
+About the chatbot
 ===================
 
-InqSupportBot is a chatbot integrated with dialogflow as backend and discord / twitch / telegram / socket.io (for website) as frontend.
+This chatbot integrates with dialogflow as backend and discord / twitch / telegram / socket.io (for website) as frontend.
 
 
 How it works
@@ -203,11 +203,15 @@ A **tracker** is a Discord message that shows live server time, player count, te
 
 Discord admins can use `/rust` right away. Use `/rust manage` to give other Discord roles access.
 
-1. **Sign in.** Run `/rust login`. Choose **Sign in on bot server** to scan a Steam QR code, or **Sign in on this computer** to use Chrome on your own device. Follow the Facepunch and Steam prompts.
+1. **Sign in.** Run `/rust login` and open the sign-in link in Chrome. The page detects the extension and starts Facepunch and Steam sign-in automatically. Confirm your Steam account when you return.
 2. **Pair your server.** Run `/rust pair` in the Discord channel where you want the tracker. Within ten minutes, choose **Rust+ → Pair with Server** in game. Your tracker appears in that channel.
 3. **Pair your devices.** Choose **Pair** on a Storage Monitor, Smart Switch, or Smart Alarm in game. Teammates who sign in and pair the same server can add devices to the same tracker.
 
-For **Sign in on this computer**, the page guides you through installing this bot's Chrome extension once: download and unzip it, open `chrome://extensions`, enable **Developer mode**, and choose **Load unpacked** with the extracted folder. Return to the sign-in page to continue automatically, then confirm the Steam account shown after signing in. The extension's source is in [extensions/rustplus-login](extensions/rustplus-login). This option works with both a hosted bot and local Windows testing.
+On first use, download and unzip the extension from the sign-in page. Copy `chrome://extensions` into Chrome's address bar, enable **Developer mode**, and choose **Load unpacked** with the extracted folder. Chrome requires you to open this address yourself. Return to the sign-in page to continue automatically. The extension's source is in [extensions/rustplus-login](extensions/rustplus-login); it works with both a hosted bot and local Windows testing.
+
+The sign-in page uses your browser's preferred language: English or Russian, with English as the default.
+
+The same page also offers **Sign-in without extension**. Read the location warning and wait for the five-second countdown before continuing: Steam will see the bot server's location when you approve the QR sign-in.
 
 ### Manage devices and alerts
 
@@ -243,7 +247,7 @@ Every teammate can use these commands. In `/rust edit` → **Edit address and ch
 
 >! Invite the bot with the `bot` and `applications.commands` scopes. Give it **View Channel**, **Send Messages**, and **Read Message History** in the tracker channel. Add **Send Messages in Threads** for threads, **Embed Links** for status cards, and **Attach Files** for item icons.
 
->! For local Windows testing, run `yarn install` and `node server.js`, then open the sign-in link on that PC. For Docker, the inq.name Compose and nginx files already route `/rust/login` to the bot. On another host, set `RUSTPLUS_PUBLIC_URL` to your public HTTPS address and proxy that path to port 9090.
+>! For local Windows testing, run `yarn install` and `node server.js`, then open the sign-in link on that PC. For a hosted bot, set `RUSTPLUS_PUBLIC_URL` to your public HTTPS address and proxy `/rust/login` to port 9090. The downloaded extension is configured for that address.
 
 >! Keep the bot's `data` directory private and persistent so sign-ins and pairings survive restarts. The host needs outbound HTTPS and access to `mtalk.google.com:5228` for pairing and alarm notifications.
 
@@ -291,7 +295,7 @@ Developers on Telegram:
 
 License
 -------
-InqSupportBot is open-sourced software licensed under the [Apache-2.0 License](https://opensource.org/licenses/Apache-2.0).
+This chatbot is open-source software licensed under the [Apache-2.0 License](https://opensource.org/licenses/Apache-2.0).
 
 #### Disclaimer
 

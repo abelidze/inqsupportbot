@@ -443,11 +443,10 @@ export class RustPlusDiscordService {
             }).catch(() => console.warn('[Rust+] Could not update the private sign-in reply.'));
             const login = await this.rustPlus.beginLogin(guildId, user.id, options.getBoolean('reconnect') ?? false, onLinked);
             if (login.steamId) return `Steam account ${login.steamId} is already linked to your Discord account. Use /rust pair in any channel where you have Rust access.`;
-            const button = new discord.ButtonBuilder().setLabel('Sign in on bot server').setStyle(discord.ButtonStyle.Link).setURL(login.url);
-            const local = new discord.ButtonBuilder().setLabel('Sign in on this computer').setStyle(discord.ButtonStyle.Link).setURL(login.localUrl);
+            const button = new discord.ButtonBuilder().setLabel('Connect Rust+').setStyle(discord.ButtonStyle.Link).setURL(login.url);
             return {
-                content: 'Choose where to sign in. Local sign-in uses a Chrome extension. After linking your account, use /rust pair.',
-                components: [new discord.ActionRowBuilder().addComponents(button, local)],
+                content: 'Open your private sign-in page to connect Steam. After linking your account, use /rust pair.',
+                components: [new discord.ActionRowBuilder().addComponents(button)],
             };
         }
         if (sub === 'manage') return this.#manage(interaction);

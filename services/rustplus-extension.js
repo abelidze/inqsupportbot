@@ -3,7 +3,8 @@ import { buffer } from 'node:stream/consumers';
 import yazl from 'yazl';
 
 const directory = new URL('../extensions/rustplus-login/', import.meta.url);
-const files = ['manifest.json', 'config.json', 'worker.js', 'bridge.js', 'companion.js', 'complete.html'];
+const files = ['manifest.json', 'config.json', 'worker.js', 'bridge.js', 'companion.js', 'complete.html', 'complete.js',
+    '_locales/en/messages.json', '_locales/ru/messages.json'];
 
 export async function extensionArchive(origin) {
     const url = new URL(origin);

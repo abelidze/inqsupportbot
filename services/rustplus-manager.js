@@ -16,6 +16,7 @@ import { requireTeamRoleKey, validateTeamRoles } from './rustplus-role-settings.
 
 const PAIR_WINDOW = 10 * 60_000;
 const LOGIN_WINDOW = 10 * 60_000;
+const HOSTED_LOGIN_DELAY = 5000;
 const randomKey = () => randomBytes(32).toString('base64url');
 const shortId = () => randomBytes(6).toString('hex');
 const accountKey = userId => `account/${userId}`;
@@ -335,9 +336,7 @@ export class RustPlusService {
         this.challenges.set(ticket, { guildId, userId, onLinked, phase: 'start', until: Date.now() + LOGIN_WINDOW });
         const url = new URL('/rust/login', this.publicUrl);
         url.searchParams.set('ticket', ticket);
-        const localUrl = new URL(url);
-        localUrl.pathname = '/rust/login/local-start';
-        return { url: url.href, localUrl: localUrl.href };
+        return { url: url.href };
     }
     #challenge(state, phase, browser) {
         const challenge = this.challenges.get(state);
@@ -355,22 +354,25 @@ export class RustPlusService {
         void challenge.session?.close().catch(() => {});
     }
 
-    async startHostedLogin(ticket, browser) {
-        const challenge = this.#challenge(ticket, 'start', undefined);
-        if (!browser) fail('Open the login link in a browser that accepts cookies.');
-        const active = [...this.challenges.values()].filter(c => c.session && ['waiting', 'registering'].includes(c.phase));
+    prepareHostedLogin(state, browser) {
+        const challenge = this.#challenge(state, 'local', browser);
+        challenge.hostedAfter = Date.now() + HOSTED_LOGIN_DELAY;
+        return { delayMs: HOSTED_LOGIN_DELAY };
+    }
+
+    async startHostedLogin(state, browser) {
+        const challenge = this.#challenge(state, 'local', browser);
+        if (!challenge.hostedAfter || Date.now() < challenge.hostedAfter) fail('Wait for the sign-in warning countdown, then continue.');
+        const active = [...this.challenges.values()].filter(c => c.session && ['opening', 'waiting', 'registering'].includes(c.phase));
         if (active.length >= 3) fail('Sign-in is busy. Try again after another player finishes.');
-        this.challenges.delete(ticket);
-        const state = randomKey();
-        challenge.browser = browser;
-        challenge.phase = 'waiting';
-        challenge.session = this.createLoginBrowser();
-        challenge.timer = setTimeout(() => this.#closeChallenge(state), challenge.until - Date.now());
-        challenge.timer.unref();
-        this.challenges.set(state, challenge);
+        challenge.phase = 'opening';
+        delete challenge.uploadKey;
+        delete challenge.hostedAfter;
         try {
+            challenge.session = this.createLoginBrowser();
             await challenge.session.start();
-            this.#challenge(state, 'waiting', browser);
+            this.#challenge(state, 'opening', browser);
+            challenge.phase = 'waiting';
         } catch {
             this.#closeChallenge(state);
             fail('Could not open the Steam sign-in browser. Try /rust login again.');
@@ -397,6 +399,7 @@ export class RustPlusService {
 
     localLoginDetails(state, browser) {
         const challenge = this.#challenge(state, 'local', browser);
+        delete challenge.hostedAfter;
         return { endpoint: new URL('/rust/login/local-result?state=' + state, this.publicUrl).href,
             uploadKey: challenge.uploadKey, expiresAt: challenge.until };
     }

@@ -1,0 +1,8 @@
+{
+  "name": {
+    "message": "Вход в Rust+"
+  },
+  "description": {
+    "message": "Подключите Rust+ к боту Discord через Steam в своём браузере."
+  }
+}

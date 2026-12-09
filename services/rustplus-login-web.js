@@ -1,13 +1,23 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { extensionArchive } from './rustplus-extension.js';
+import { languageScript } from './rustplus-login-i18n.js';
 
 const START = '/rust/login';
 const routes = new Set([START, ...['session', 'frame', 'status', 'click', 'cancel', 'local-start', 'local', 'local-details',
-    'local-result', 'local-confirm', 'extension.zip'].map(path => START + '/' + path)]);
-const apiRoutes = new Set(['status', 'click', 'local-details', 'local-result', 'local-confirm'].map(path => START + '/' + path));
+    'local-result', 'local-confirm', 'hosted-warning', 'hosted-start', 'extension.zip'].map(path => START + '/' + path)]);
+const apiRoutes = new Set(['status', 'click', 'local-details', 'local-result', 'local-confirm', 'hosted-warning', 'hosted-start'].map(path => START + '/' + path));
 const randomValue = /^[A-Za-z0-9_-]{43}$/;
-const style = 'html{color-scheme:dark}body{font:1rem/1.5 Inter,system-ui,sans-serif;margin:3rem auto;padding:0 1rem;max-width:1000px;background:#17191d;color:#eee}h1{font-size:1.6rem}button{font:inherit;padding:.6rem 1rem;cursor:pointer}img{display:block;width:100%;height:auto;margin:1rem 0;border:1px solid #555}img[hidden]{display:none}p{max-width:48rem}#status{min-height:1.5rem}';
-const script = `
+const style = `
+:root{color-scheme:dark;--bg:#180e12;--panel:#23161c;--line:#50313e;--muted:#c5adb7;--ink:#fff2f5;--accent:#ee647c}
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;padding:24px 16px;background:radial-gradient(ellipse at 50% 0,#582039 0,transparent 65%),var(--bg);color:var(--ink);font:15px/1.6 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;min-height:100vh}
+.brand{max-width:680px;margin:0 auto 16px;display:flex;align-items:center;gap:12px;font-weight:700;letter-spacing:.04em}.brand-logo{flex-shrink:0;filter:drop-shadow(0 3px 8px #a1274140)}.brand small{margin-left:auto;color:var(--muted);font-weight:400;letter-spacing:0}
+main{max-width:680px;margin:auto;padding:24px;background:var(--panel);border:1px solid var(--line);border-radius:20px;box-shadow:0 24px 70px #0004}.wide{max-width:1066px}.eyebrow{color:var(--accent);font-size:11px;font-weight:750;letter-spacing:.14em;text-transform:uppercase;margin:0 0 8px}h1{font-size:clamp(25px,4vw,34px);letter-spacing:-.035em;line-height:1.2;margin:0 0 12px}h2{font-size:18px;line-height:1.4;margin:0 0 10px}p{margin:0 0 16px}.intro,.muted{color:var(--muted)}.intro{max-width:55ch}a{color:var(--accent);text-underline-offset:3px}a:hover{color:#ffb7c9}button,.button{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:44px;border:1px solid transparent;border-radius:9px;padding:10px 17px;font:inherit;font-weight:650;line-height:1.4;background:var(--accent);color:#240d16;text-decoration:none;cursor:pointer;transition:background .15s,border-color .15s}button:hover,.button:hover{background:#ff8ba0;color:#240d16}button:disabled{background:#4b3440;color:#bea8b2;cursor:not-allowed}.secondary{background:transparent;color:var(--ink);border-color:#704657}.secondary:hover{background:#3c2330;color:var(--ink);border-color:#b78095}.quiet{background:transparent;color:var(--muted);font-weight:500}.quiet:hover{background:#3c2330;color:var(--ink)}:focus-visible{outline:3px solid #ffd3df;outline-offset:4px}
+.steps{list-style:none;padding:0;margin:18px 0 12px;counter-reset:steps}.steps li{counter-increment:steps;display:flex;gap:15px;padding:0 0 14px}.steps li:last-child{padding-bottom:0}.steps li:before{content:counter(steps);flex:0 0 30px;height:30px;display:grid;place-items:center;background:#422330;border:1px solid #754254;border-radius:50%;font-size:13px;font-weight:700}.steps strong{display:block;font-size:15px;margin:1px 0 4px}.steps p{margin:0 0 10px;color:var(--muted);font-size:14px}.steps .button{font-size:14px}.steps .inline{display:inline}code{font-family:ui-monospace,Consolas,monospace;font-size:.9em;padding:3px 6px;background:#1c1016;border:1px solid var(--line);border-radius:5px}.address{display:flex;align-items:center;flex-wrap:wrap;gap:10px}.address button{padding:6px 11px;min-height:36px;font-size:13px}.note{background:#351e29;border:1px solid #623648;border-radius:10px;padding:12px 15px;color:#eac3d2;font-size:13px}.fallback{margin-top:16px;padding-top:14px;border-top:1px solid var(--line)}.fallback button{width:100%}
+.status{display:flex;align-items:flex-start;gap:10px;margin:14px 0 0;color:#e8cad6;font-size:14px}.status:before{content:"";width:7px;height:7px;flex-shrink:0;background:#e68ca6;border-radius:50%;margin-top:8px}#status{margin:0}.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}.warning{border:1px solid #8b6041;background:#30281e;border-radius:13px;padding:22px;margin-top:24px}.warning h2{color:#ffcc94}.warning p{color:#e1cab3}.warning .timer{font-size:13px;color:#d1b493;margin:15px 0}.account{display:block;overflow-wrap:anywhere;padding:14px 17px;margin-top:18px;border:1px solid var(--line);border-radius:9px;background:#1c1016;font-family:ui-monospace,monospace}#screen{display:block;width:100%;height:auto;border:1px solid var(--line);border-radius:10px;margin-top:12px}.footer{max-width:680px;margin:18px auto 0;text-align:center;font-size:12px;color:#b696a4}
+@media(max-width:560px){body{padding:20px 12px}.brand{margin:0 8px 18px}.brand small{font-size:11px}main{padding:24px 20px;border-radius:15px}.steps li{gap:12px}.warning{padding:18px}.actions>*{flex:1}h1{font-size:27px}}@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+`;
+const bootScript = languageScript + `document.getElementById('begin').requestSubmit();`;
+const script = languageScript + `
 const screen = document.getElementById('screen');
 const status = document.getElementById('status');
 const cancel = document.getElementById('cancel');
@@ -48,13 +58,13 @@ async function poll() {
         const result = await (await request('status', undefined, signal)).json();
         if (stopped || action !== actionVersion) return;
         if (result.status === 'connected') {
-            status.textContent = 'Rust+ connected. Close this tab and use /rust pair in Discord.';
+            status.textContent = t('Rust+ connected. Close this tab and use /rust pair in Discord.');
             stopped = true;
         } else if (result.status === 'failed') {
             const message = result.message || 'Sign-in could not finish. Return to Discord and run /rust login again.';
             throw new Error(message);
         } else if (result.status === 'registering') {
-            status.textContent = 'Connecting your Rust+ account and registering push notifications...';
+            status.textContent = t('Connecting your Rust+ account and registering push notifications...');
             screen.hidden = true;
         } else {
             const response = await request('frame', undefined, signal);
@@ -77,17 +87,17 @@ async function poll() {
                 screen.style.pointerEvents = '';
                 screen.hidden = false;
                 if (result.stage === 'steam_openid' || result.stage === 'steam_login') {
-                    status.textContent = 'Scan and approve the QR code in Steam mobile. When Steam shows your account, click Sign in once and wait for the page to update.';
+                    status.textContent = t('Scan and approve the QR code in Steam mobile. When Steam shows your account, click Sign in once and wait for the page to update.');
                 } else if (result.stage === 'facepunch_app' || result.stage === 'facepunch_callback') {
-                    status.textContent = 'Completing sign-in with Facepunch...';
+                    status.textContent = t('Completing sign-in with Facepunch...');
                 } else {
-                    status.textContent = 'Read the Facepunch notice and click Login with Steam below. Then scan the Steam QR code using Steam mobile.';
+                    status.textContent = t('Read the Facepunch notice and click Login with Steam below. Then scan the Steam QR code using Steam mobile.');
                 }
             }
         }
     } catch (error) {
         if (!signal.aborted && action === actionVersion) {
-            status.textContent = error.message;
+            status.textContent = t(error.message);
             stopped = true;
         }
     } finally {
@@ -116,33 +126,35 @@ screen.addEventListener('click', async event => {
     frameVersion = 0;
     interruptPoll();
     screen.style.pointerEvents = 'none';
-    status.textContent = 'Waiting for the sign-in page to update...';
+    status.textContent = t('Waiting for the sign-in page to update...');
     const bounds = screen.getBoundingClientRect();
     try {
         await polling;
         if (stopped) return;
         const result = await (await request('click', { x: Math.floor((event.clientX - bounds.left) * 1000 / bounds.width),
             y: Math.floor((event.clientY - bounds.top) * 800 / bounds.height), version })).json();
-        if (!stopped && !result.accepted) status.textContent = 'The sign-in page changed. Waiting for its current view...';
-    } catch (error) { if (!stopped) status.textContent = error.message; }
+        if (!stopped && !result.accepted) status.textContent = t('The sign-in page changed. Waiting for its current view...');
+    } catch (error) { if (!stopped) status.textContent = t(error.message); }
     finally { busy = false; schedule(0); }
 });
 cancel.addEventListener('click', async () => {
     finish();
     try { await request('cancel', {}); } catch {}
-    status.textContent = 'Sign-in canceled. You can start again with /rust login.';
+    status.textContent = t('Sign-in canceled. You can start again with /rust login.');
 });
 window.addEventListener('pagehide', finish);
 polling = poll();
 `;
-const localScript = `
+const localScript = languageScript + `
 const status = document.getElementById('status');
 const install = document.getElementById('install');
-const start = document.getElementById('start');
 const confirm = document.getElementById('confirm');
 const account = document.getElementById('account');
 const cancel = document.getElementById('cancel');
-let ready = false, started = false, stopped = false, busy = false, revision = 0, timer;
+const warning = document.getElementById('warning');
+const proceed = document.getElementById('continue');
+const countdown = document.getElementById('countdown');
+let ready = false, started = false, stopped = false, busy = false, phase, revision = 0, timer, countdownTimer, hostedAt = 0;
 async function request(action, body) {
     const response = await fetch('/rust/login/' + action + location.search, {
         cache: 'no-store', ...(body === undefined ? {} : {
@@ -156,26 +168,52 @@ function finish(message) {
     stopped = true;
     revision++;
     clearTimeout(timer);
-    status.textContent = message;
-    install.hidden = start.hidden = confirm.hidden = cancel.hidden = true;
+    clearTimeout(countdownTimer);
+    status.textContent = t(message);
+    install.hidden = warning.hidden = confirm.hidden = cancel.hidden = true;
 }
 function show(result) {
+    phase = result.status;
     if (result.status === 'connected') finish('Rust+ connected. Return to Discord and use /rust pair.');
     else if (result.status === 'failed') finish(result.message || 'Sign-in failed. Start a new /rust login.');
     else if (result.status === 'confirm') {
         if (!/^\\d{17}$/.test(result.steamId)) throw new Error('The Steam account could not be displayed. Start a new /rust login.');
-        status.textContent = 'Check this is your Steam account, then link it to your Discord account.';
+        status.textContent = t('Check this is your Steam account, then link it to your Discord account.');
         account.textContent = result.steamId;
         account.href = 'https://steamcommunity.com/profiles/' + result.steamId;
         account.hidden = false;
         confirm.hidden = false;
-        install.hidden = start.hidden = true;
+        install.hidden = warning.hidden = true;
+        clearTimeout(countdownTimer);
         started = true;
-    } else if (result.status === 'registering') {
-        status.textContent = 'Connecting your Rust+ account and registering notifications...';
-        install.hidden = start.hidden = confirm.hidden = true;
+    } else if (result.status === 'registering' || result.status === 'opening') {
+        status.textContent = t(result.status === 'opening' ? 'Opening a temporary browser on the bot server...' : 'Connecting your Rust+ account and registering notifications...');
+        install.hidden = warning.hidden = confirm.hidden = true;
         started = true;
+    } else if (result.status === 'waiting') {
+        stopped = true;
+        location.replace('/rust/login/session' + location.search);
+    } else if (result.status === 'local' && !ready && warning.hidden) {
+        install.hidden = false;
+        status.textContent = t('Waiting for the extension. Sign-in starts automatically.');
     }
+}
+async function startLocal() {
+    if (!ready || started || stopped || busy || phase !== 'local') return;
+    busy = true;
+    revision++;
+    clearTimeout(timer);
+    clearTimeout(countdownTimer);
+    hostedAt = 0;
+    install.hidden = warning.hidden = true;
+    status.textContent = t('Opening Facepunch and Steam in your browser...');
+    try {
+        const details = await request('local-details');
+        if (stopped) return;
+        started = true;
+        window.postMessage({ type: 'inq-rustplus:start', ...details }, location.origin);
+    } catch (error) { if (!stopped) finish(error.message); }
+    finally { busy = false; if (!stopped) { clearTimeout(timer); timer = setTimeout(poll, 0); } }
 }
 async function poll() {
     const current = revision;
@@ -183,7 +221,10 @@ async function poll() {
         if (stopped || busy) return;
         if (!ready) window.postMessage({ type: 'inq-rustplus:hello' }, location.origin);
         const result = await request('status');
-        if (!stopped && current === revision) show(result);
+        if (!stopped && current === revision) {
+            show(result);
+            await startLocal();
+        }
     } catch (error) { if (!stopped && current === revision) finish(error.message); }
     finally {
         clearTimeout(timer);
@@ -194,40 +235,94 @@ window.addEventListener('message', event => {
     if (event.source !== window || event.origin !== location.origin || stopped || !event.data) return;
     if (event.data.type === 'inq-rustplus:ready') {
         ready = true;
-        install.hidden = true;
-        if (!started) {
-            start.hidden = false;
-            status.textContent = 'The extension is ready. Continue to Facepunch and Steam in a new tab.';
+        install.hidden = warning.hidden = true;
+        clearTimeout(countdownTimer);
+        hostedAt = 0;
+        if (event.data.started && !started) {
+            started = true;
+            status.textContent = t('Complete sign-in in the Facepunch tab, then return here to confirm your Steam account.');
         }
+        void startLocal();
     } else if (started && event.data.type === 'inq-rustplus:started') {
-        status.textContent = 'Complete sign-in in the Facepunch tab, then return here to confirm your Steam account.';
+        status.textContent = t('Complete sign-in in the Facepunch tab, then return here to confirm your Steam account.');
     } else if (started && event.data.type === 'inq-rustplus:error') {
         finish(typeof event.data.message === 'string' ? event.data.message.slice(0, 300) : 'Local sign-in failed. Start a new /rust login.');
     }
 });
-start.addEventListener('click', async () => {
-    if (!ready || started || stopped || busy) return;
+function tick() {
+    const seconds = Math.max(0, Math.ceil((hostedAt - Date.now()) / 1000));
+    proceed.disabled = seconds > 0;
+    countdown.textContent = t(seconds ? t('You can continue in {seconds} seconds.').replace('{seconds}', seconds) : 'You can continue if you understand the risks.');
+    if (seconds) countdownTimer = setTimeout(tick, 250);
+}
+document.getElementById('fallback').addEventListener('click', async () => {
+    if (ready || started || stopped || busy) return;
     busy = true;
     revision++;
     clearTimeout(timer);
-    start.disabled = true;
+    install.hidden = true;
+    warning.hidden = false;
+    proceed.disabled = true;
+    countdown.textContent = t('Preparing the countdown...');
+    status.textContent = t('Review the warning before continuing.');
     try {
-        const details = await request('local-details');
+        const { delayMs } = await request('hosted-warning', {});
         if (stopped) return;
-        started = true;
-        start.hidden = true;
-        status.textContent = 'Opening Facepunch sign-in...';
-        window.postMessage({ type: 'inq-rustplus:start', ...details }, location.origin);
+        hostedAt = Date.now() + Math.max(5000, delayMs);
+        tick();
     } catch (error) { if (!stopped) finish(error.message); }
     finally { busy = false; if (!stopped) { clearTimeout(timer); timer = setTimeout(poll, 0); } }
 });
+document.getElementById('back').addEventListener('click', () => {
+    if (stopped || busy) return;
+    clearTimeout(countdownTimer);
+    hostedAt = 0;
+    warning.hidden = true;
+    install.hidden = false;
+    status.textContent = t('Waiting for the extension. Sign-in starts automatically.');
+});
+proceed.addEventListener('click', async () => {
+    if (stopped || busy || ready || started || !hostedAt || Date.now() < hostedAt) return;
+    busy = true;
+    revision++;
+    clearTimeout(timer);
+    clearTimeout(countdownTimer);
+    proceed.disabled = true;
+    status.textContent = t('Opening a temporary browser on the bot server...');
+    try {
+        await request('hosted-start', {});
+        if (stopped) return;
+        stopped = true;
+        location.replace('/rust/login/session' + location.search);
+    } catch (error) { if (!stopped) finish(error.message); }
+    finally { busy = false; }
+});
+async function chromeSettings(event) {
+    event.preventDefault();
+    if (ready) {
+        window.postMessage({ type: 'inq-rustplus:settings' }, location.origin);
+        return;
+    }
+    const help = document.getElementById('settings-help');
+    try {
+        await navigator.clipboard.writeText('chrome://extensions');
+        help.textContent = t('Copied. Paste into Chrome’s address bar and press Enter.');
+    } catch {
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.selectAllChildren(document.getElementById('extensions-address'));
+        help.textContent = t('Copy the selected address, paste it into Chrome’s address bar, and press Enter.');
+    }
+}
+document.getElementById('extensions-link').addEventListener('click', chromeSettings);
+document.getElementById('copy-address').addEventListener('click', chromeSettings);
 confirm.addEventListener('click', async () => {
     if (stopped || busy) return;
     busy = true;
     revision++;
     clearTimeout(timer);
     confirm.disabled = true;
-    status.textContent = 'Connecting your Rust+ account...';
+    status.textContent = t('Connecting your Rust+ account...');
     try {
         const result = await request('local-confirm', {});
         if (!stopped) show(result);
@@ -239,14 +334,18 @@ cancel.addEventListener('click', async () => {
     window.postMessage({ type: 'inq-rustplus:cancel' }, location.origin);
     try { await request('cancel', {}); } catch {}
 });
-window.addEventListener('pagehide', () => { stopped = true; revision++; clearTimeout(timer); });
+window.addEventListener('pagehide', () => { stopped = true; revision++; clearTimeout(timer); clearTimeout(countdownTimer); });
 poll();
 `;
 const hash = value => createHash('sha256').update(value).digest('base64');
 
-function page(res, status, title, description, content = '') {
+function page(res, status, title, description, content = '', wide = false) {
     res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>${style}</style><main><h1>${title}</h1><p>${description}</p>${content}</main></html>`);
+    if (!content.includes('<script>')) content += '<script>' + languageScript + '</script>';
+    const scriptAt = content.indexOf('<script>');
+    const scripts = content.slice(scriptAt);
+    content = content.slice(0, scriptAt);
+    res.end(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>${style}</style></head><body><header class="brand"><svg class="brand-logo" width="42" height="42" viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M24 2 44 13v22L24 46 4 35V13Z" fill="#8f2947" stroke="#ee647c" stroke-width="2"/><path d="m13 27 10-15h9l-7 11h10L20 38l4-11Z" fill="#fff2f5"/><path d="M36 9v8m-4-4h8" stroke="#ffb7c9" stroke-width="2.5" stroke-linecap="round"/></svg><span>RUST+</span><small>Discord account link</small></header><main${wide ? ' class="wide"' : ''}><h1>${title}</h1><p class="intro">${description}</p>${content}</main><footer class="footer">Your sign-in link is private and expires after 10 minutes.</footer>${scripts}</body></html>`);
 }
 
 const retry = res => page(res, 400, 'Start a new Rust+ sign-in', 'Return to Discord and run /rust login again.');
@@ -284,7 +383,7 @@ export class RustPlusLoginWeb {
         if (!routes.has(url.pathname)) return false;
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader('Referrer-Policy', 'no-referrer');
-        res.setHeader('Content-Security-Policy', `default-src 'none'; style-src 'sha256-${hash(style)}'; script-src 'sha256-${hash(script)}' 'sha256-${hash(localScript)}'; img-src 'self' blob:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`);
+        res.setHeader('Content-Security-Policy', `default-src 'none'; style-src 'sha256-${hash(style)}'; script-src 'sha256-${hash(script)}' 'sha256-${hash(localScript)}' 'sha256-${hash(bootScript)}' 'sha256-${hash(languageScript)}'; img-src 'self' blob:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`);
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.setHeader('X-Robots-Tag', 'noindex, nofollow');
         void this.#route(url, req, res).catch(() => {
@@ -308,7 +407,6 @@ export class RustPlusLoginWeb {
         }
         if (req.url.length > 1024 || query.size !== 1) throw new Error('Invalid login request.');
         const start = path === START || path === START + '/local-start';
-        const localStart = path === START + '/local-start';
         const key = query.get(start ? 'ticket' : 'state');
         if (!randomValue.test(key ?? '')) throw new Error('Invalid login request.');
         if (path === START + '/local-result') {
@@ -324,7 +422,7 @@ export class RustPlusLoginWeb {
         const value = values.length === 1 ? values[0].slice(this.cookieName.length + 1) : '';
         const browser = randomValue.test(value) ? value : null;
         const post = req.method === 'POST';
-        const action = path === START + '/click' || path === START + '/cancel' || path === START + '/local-confirm';
+        const action = ['click', 'cancel', 'local-confirm', 'hosted-warning', 'hosted-start'].some(action => path === START + '/' + action);
         if ((action && !post) || (!action && !start && req.method !== 'GET') || (start && !post && req.method !== 'GET')) {
             if (apiRoutes.has(path)) return json(res, 405, { error: 'Unsupported request.' });
             return page(res, 405, 'Unsupported request', 'Open the sign-in link from Discord.');
@@ -337,34 +435,38 @@ export class RustPlusLoginWeb {
         if (start && !post) {
             const id = browser || randomBytes(32).toString('base64url');
             res.setHeader('Set-Cookie', `${this.cookieName}=${id}; Max-Age=600; Path=/; HttpOnly;${this.secure ? ' Secure;' : ''} SameSite=Lax`);
-            if (localStart) return page(res, 200, 'Sign in on your computer',
-                'Use your own Chrome browser to approve Rust+ access with Facepunch and Steam. The extension sends your Rust+ authorization to this bot, and you confirm which Steam account to link to Discord.',
-                '<form method="post"><button type="submit">Continue with local sign-in</button></form>');
-            return page(res, 200, 'Connect Rust+ to Discord',
-                'This opens a temporary browser on the bot host. Read the Facepunch consent notice, then scan the Steam QR code with the Steam mobile app. The bot saves your Rust+ credential for your Discord user, reusable in guilds where you have bot access, and closes the temporary Steam browser session after sign-in.',
-                '<form method="post"><button type="submit">Start Steam sign-in</button></form>');
+            return page(res, 200, 'Connect Rust+ to Discord', 'Preparing your private sign-in page...',
+                '<form id="begin" method="post"><noscript><p>Enable JavaScript to use sign-in, then open your Discord link again.</p></noscript></form><script>' + bootScript + '</script>');
         }
         if (!browser) throw new Error('Missing login cookie.');
         if (start) {
-            if (localStart) {
-                const { state } = await this.manager.startLocalLogin(key, browser);
-                return redirect(res, START + '/local?state=' + state);
-            }
-            const { state } = await this.manager.startHostedLogin(key, browser);
-            return redirect(res, START + '/session?state=' + state);
+            const { state } = await this.manager.startLocalLogin(key, browser);
+            return redirect(res, START + '/local?state=' + state);
         }
         if (path === START + '/session') {
             await this.manager.loginStatus(key, browser);
-            return page(res, 200, 'Sign in to Rust+',
-                'Use the Steam mobile app to scan the QR code in the temporary browser below. Steam will ask you to approve a browser session on the bot host.',
-                '<p id="status" role="status">Opening sign-in...</p><img id="screen" width="1000" height="800" alt="Live Facepunch consent and Steam QR sign-in. Click Login with Steam, then scan the QR code using Steam mobile." hidden><button id="cancel" type="button">Cancel sign-in</button><script>' + script + '</script>');
+            return page(res, 200, 'Sign in through the bot',
+                'Follow the Facepunch prompts below. Scan the Steam QR code with your mobile app and review the sign-in location before approving.',
+                '<div class="status"><p id="status" role="status">Opening sign-in...</p></div><img id="screen" width="1000" height="800" alt="Live Facepunch and Steam sign-in. Click the controls here and scan the QR code with Steam mobile." hidden><div class="actions"><button id="cancel" class="secondary" type="button">Cancel sign-in</button></div><script>' + script + '</script>', true);
         }
         if (path === START + '/local') {
             await this.manager.loginStatus(key, browser);
-            return page(res, 200, 'Sign in on your computer',
-                'Complete the Facepunch and Steam prompts in Chrome, then confirm your Steam account here.',
-                '<div id="install"><p>Install the extension once in Chrome.</p><ol><li><a href="/rust/login/extension.zip" download>Download the extension</a> and extract the ZIP.</li><li>Open <code>chrome://extensions</code> and enable <strong>Developer mode</strong>.</li><li>Choose <strong>Load unpacked</strong> and select the extracted folder containing <code>manifest.json</code>.</li><li>Return to this tab. It will detect the extension automatically. Refresh this page if it keeps waiting.</li></ol></div>' +
-                '<p id="status" role="status">Checking for the extension...</p><a id="account" target="_blank" rel="noopener noreferrer" hidden></a><p><button id="start" type="button" hidden>Sign in with Steam</button> <button id="confirm" type="button" hidden>Link this Steam account</button> <button id="cancel" type="button">Cancel sign-in</button></p><script>' + localScript + '</script>');
+            return page(res, 200, 'Sign in to Rust+',
+                'Link Steam to Discord. Install the extension once to sign in from your browser.',
+                '<section id="install" hidden aria-label="Chrome extension setup"><ol class="steps">' +
+                '<li><div><strong>Get the extension</strong><p>Download and extract the ZIP.</p><a class="button" href="/rust/login/extension.zip" download>Download extension <span aria-hidden="true">↓</span></a></div></li>' +
+                '<li><div><strong>Open extensions</strong><p>Paste this address into Chrome and enable <b>Developer mode</b>.</p><div class="address"><a id="extensions-link" href="chrome://extensions" title="Copy the Chrome extensions address"><code id="extensions-address">chrome://extensions</code></a><button id="copy-address" class="secondary" type="button">Copy address</button></div><p id="settings-help" role="status">Click the address to copy it.</p></div></li>' +
+                '<li><div><strong>Load the extension</strong><p>Click <b>Load unpacked</b>, select the extracted folder, then return here.</p></div></li></ol>' +
+                '' +
+                '<div class="fallback"><button id="fallback" class="secondary" type="button">Sign-in without extension</button></div></section>' +
+                '<section id="warning" class="warning" aria-labelledby="warning-title" hidden><h2 id="warning-title">Before you continue</h2><p>This method may be unstable and unsafe. Steam runs in a temporary browser on the bot server, so you must trust the bot host with that sign-in session.</p><p>The server’s location may trigger Steam Guard warnings or cause sign-in to fail. Only approve a request you recognize.</p><p id="countdown" class="timer" role="status"></p><div class="actions"><button id="continue" type="button" disabled>Continue anyway</button><button id="back" class="secondary" type="button">Back to setup</button></div></section>' +
+                '<div class="status"><p id="status" role="status">Checking for the extension...</p></div><a id="account" class="account" target="_blank" rel="noopener noreferrer" hidden></a><div class="actions"><button id="confirm" type="button" hidden>Link this Steam account</button><button id="cancel" class="quiet" type="button">Cancel sign-in</button></div><script>' + localScript + '</script>');
+        }
+        if (path === START + '/hosted-warning' || path === START + '/hosted-start') {
+            await readJson(req, 256);
+            if (path === START + '/hosted-warning') return json(res, 200, this.manager.prepareHostedLogin(key, browser));
+            await this.manager.startHostedLogin(key, browser);
+            return json(res, 200, { url: START + '/session?state=' + key });
         }
         if (path === START + '/local-details') return json(res, 200, this.manager.localLoginDetails(key, browser));
         if (path === START + '/local-confirm') {

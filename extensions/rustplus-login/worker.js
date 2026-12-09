@@ -29,10 +29,16 @@ async function checkSource(sender) {
     const local = origin.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname);
     if ((!local && origin.protocol !== 'https:') || origin.origin !== botOrigin) throw new Error('Invalid bot address.');
     const source = new URL(sender.url);
-    if (!sender.tab || sender.frameId !== 0 || source.origin !== botOrigin || source.pathname !== '/rust/login/local') {
+    if (!sender.tab || sender.frameId !== 0 || source.origin !== botOrigin || source.pathname !== '/rust/login/local'
+        || source.searchParams.size !== 1 || !KEY.test(source.searchParams.get('state') ?? '') || source.hash) {
         throw new Error('Open the local sign-in link from Discord.');
     }
     return source;
+}
+
+function sameAttempt(attempt, sender, source) {
+    return Boolean(attempt && attempt.expiresAt > Date.now() && attempt.sourceTabId === sender.tab.id
+        && attempt.endpoint === source.origin + '/rust/login/local-result?state=' + source.searchParams.get('state'));
 }
 
 async function start(message, sender, source) {
@@ -45,6 +51,7 @@ async function start(message, sender, source) {
         throw new Error('This sign-in link has expired. Start a new /rust login.');
     }
     const previous = await pending();
+    if (sameAttempt(previous, sender, source)) return { started: true };
     if (previous && previous.expiresAt > Date.now() && previous.sourceTabId !== sender.tab.id) {
         throw new Error('Finish or cancel your other Rust+ sign-in first.');
     }
@@ -86,7 +93,11 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
             return {};
         }
         const source = await checkSource(sender);
-        if (message?.type === 'inq-rustplus:hello') return { ready: true };
+        if (message?.type === 'inq-rustplus:hello') return { ready: true, started: sameAttempt(await pending(), sender, source) };
+        if (message?.type === 'inq-rustplus:settings') {
+            await chrome.tabs.create({ url: 'chrome://extensions', active: true });
+            return {};
+        }
         if (message?.type === 'inq-rustplus:start') return start(message, sender, source);
         if (message?.type === 'inq-rustplus:cancel') {
             const attempt = await pending();
