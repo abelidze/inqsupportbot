@@ -47,6 +47,23 @@ function credential(payload) {
     }
 }
 
+function controlLayout() {
+    return JSON.stringify([...document.querySelectorAll('a, button, input, select, textarea, label, [role="button"], [role="link"], [onclick]')].flatMap(element => {
+        const rect = element.getBoundingClientRect();
+        const style = getComputedStyle(element);
+        if (!rect.width || !rect.height || style.visibility === 'hidden' || style.pointerEvents === 'none') return [];
+        // Read control labels and geometry only. Input values can contain credentials.
+        return [[element.tagName, element.id, element.getAttribute('type'), element.getAttribute('href'),
+            element.getAttribute('aria-label'), Boolean(element.disabled),
+            element.tagName === 'INPUT' ? '' : element.textContent.trim().slice(0, 120),
+            rect.x, rect.y, rect.width, rect.height]];
+    }));
+}
+
+function navigationInterrupted(error) {
+    return /Execution context was destroyed|Cannot find context with specified id/.test(error?.message ?? '');
+}
+
 export class RustPlusLoginBrowser {
     constructor({ launchBrowser = (options) => chromium.launch(options), executablePath = process.env.RUSTPLUS_BROWSER_EXECUTABLE,
         sandbox = process.env.RUSTPLUS_BROWSER_SANDBOX !== 'false' } = {}) {
@@ -58,6 +75,8 @@ export class RustPlusLoginBrowser {
         this.closed = false;
         this.frameVersion = 0;
         this.clickableFrame = 0;
+        this.frameLayout = null;
+        this.frameTimeouts = 0;
         this.viewRevision = 0;
     }
 
@@ -191,15 +210,31 @@ export class RustPlusLoginBrowser {
 
     async screenshot() {
         if (this.closed || this.result || this.error || this.clicking) return null;
+        const revision = this.viewRevision;
         try {
             await this.#inspectPage().catch(() => {});
             if (this.closed) return null;
-            const revision = this.viewRevision;
+            const layout = await this.page.evaluate(controlLayout);
             const image = await this.page.screenshot({ type: 'png', timeout: 10_000 });
+            this.frameTimeouts = 0;
             if (this.closed || revision !== this.viewRevision || this.clicking) return null;
-            this.clickableFrame = ++this.frameVersion;
-            return { image, version: this.frameVersion };
-        } catch {
+            if (layout !== await this.page.evaluate(controlLayout)) {
+                this.clickableFrame = 0;
+                return null;
+            }
+            if (this.closed || revision !== this.viewRevision || this.clicking) return null;
+            // A refresh in transit must not invalidate the same controls already displayed.
+            if (!this.clickableFrame || layout !== this.frameLayout) {
+                this.clickableFrame = ++this.frameVersion;
+                this.frameLayout = layout;
+            }
+            return { image, version: this.clickableFrame };
+        } catch (error) {
+            this.clickableFrame = 0;
+            // The old document can disappear before framenavigated reports the new one.
+            if (navigationInterrupted(error)) { this.viewRevision++; return null; }
+            if (revision !== this.viewRevision) return null;
+            if (error?.name === 'TimeoutError' && ++this.frameTimeouts < 3) return null;
             if (!this.closed && !this.result) this.#fail('Could not display Steam sign-in. Start a new /rust login.');
             return null;
         }
@@ -213,13 +248,22 @@ export class RustPlusLoginBrowser {
         if (!Number.isSafeInteger(version) || version !== this.clickableFrame || version <= 0 || this.clicking) {
             return { accepted: false };
         }
-        this.clickableFrame = 0;
-        this.viewRevision++;
         this.clicking = true;
+        const revision = this.viewRevision;
         try {
+            const layout = await this.page.evaluate(controlLayout);
+            if (this.closed || this.result || this.error || revision !== this.viewRevision) return { accepted: false };
+            if (layout !== this.frameLayout) {
+                this.clickableFrame = 0;
+                return { accepted: false };
+            }
+            this.clickableFrame = 0;
+            this.viewRevision++;
             await this.page.mouse.click(x, y);
             return { accepted: true };
-        } catch {
+        } catch (error) {
+            this.clickableFrame = 0;
+            if (navigationInterrupted(error)) { this.viewRevision++; return { accepted: false }; }
             if (!this.closed && !this.result) this.#fail('Steam sign-in was interrupted. Start a new /rust login.');
             return { accepted: false };
         } finally {

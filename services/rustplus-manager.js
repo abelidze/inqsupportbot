@@ -1,11 +1,11 @@
-﻿import { createHash, randomBytes } from 'node:crypto';
+﻿import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import discord from 'discord.js';
 import Enmap from 'enmap';
 import storage from '../storage.js';
 import { RustPlusError } from '../api/rustplus.js';
 import { hasRustAccess } from '../api/rustplus-access.js';
 import { inspectRustPlusPairing } from '../api/rustplus-team.js';
-import { ENTITY_TYPES, parseBuiltinAliases, parseEntityId, parseGameAddress, updateRustPlusDevice, validateAlertRoleIds } from '../api/rustplus-pairing.js';
+import { ENTITY_TYPES, parseBuiltinAliases, parseEntityId, parseGameAddress, parseRustPlusAuthToken, updateRustPlusDevice, validateAlertRoleIds } from '../api/rustplus-pairing.js';
 import { completeRustPlusLogin, listenRustPlusPairings, renewRustPlusLogin, subscribeRustPlusServer } from '../api/rustplus-login.js';
 import { RustPlusLoginBrowser } from '../api/rustplus-browser.js';
 import { RustPlusSession } from './rustplus.js';
@@ -335,7 +335,9 @@ export class RustPlusService {
         this.challenges.set(ticket, { guildId, userId, onLinked, phase: 'start', until: Date.now() + LOGIN_WINDOW });
         const url = new URL('/rust/login', this.publicUrl);
         url.searchParams.set('ticket', ticket);
-        return { url: url.href };
+        const localUrl = new URL(url);
+        localUrl.pathname = '/rust/login/local-start';
+        return { url: url.href, localUrl: localUrl.href };
     }
     #challenge(state, phase, browser) {
         const challenge = this.challenges.get(state);
@@ -381,6 +383,45 @@ export class RustPlusService {
         return challenge.phase === 'waiting' ? challenge.session.screenshot() : null;
     }
 
+    startLocalLogin(ticket, browser) {
+        const challenge = this.#challenge(ticket, 'start', undefined);
+        if (!browser) fail('Open the login link in a browser that accepts cookies.');
+        this.challenges.delete(ticket);
+        const state = randomKey();
+        Object.assign(challenge, { browser, phase: 'local', uploadKey: randomKey() });
+        challenge.timer = setTimeout(() => this.#closeChallenge(state), challenge.until - Date.now());
+        challenge.timer.unref();
+        this.challenges.set(state, challenge);
+        return { state };
+    }
+
+    localLoginDetails(state, browser) {
+        const challenge = this.#challenge(state, 'local', browser);
+        return { endpoint: new URL('/rust/login/local-result?state=' + state, this.publicUrl).href,
+            uploadKey: challenge.uploadKey, expiresAt: challenge.until };
+    }
+
+    submitLocalLogin(state, uploadKey, grant) {
+        const challenge = this.challenges.get(state);
+        this.#challenge(state, 'local', challenge?.browser);
+        if (typeof uploadKey !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(uploadKey)
+            || !timingSafeEqual(Buffer.from(uploadKey), Buffer.from(challenge.uploadKey))) {
+            fail('This local sign-in has ended. Start a new /rust login.');
+        }
+        challenge.grant = parseRustPlusAuthToken(grant?.authToken, grant?.steamId ?? '');
+        delete challenge.uploadKey;
+        challenge.phase = 'confirm';
+    }
+
+    async confirmLocalLogin(state, browser) {
+        const challenge = this.#challenge(state, 'confirm', browser);
+        const grant = challenge.grant;
+        delete challenge.grant;
+        challenge.phase = 'registering';
+        await this.#finishLogin(state, browser, challenge, grant);
+        return this.loginStatus(state, browser);
+    }
+
     async clickLogin(state, browser, x, y, version) {
         if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= 1000 || y >= 800) fail('Invalid sign-in interaction.');
         const challenge = this.#challenge(state, null, browser);
@@ -405,14 +446,15 @@ export class RustPlusService {
             const grant = challenge.session.result;
             // Closing the context discards the temporary Steam browser session.
             await challenge.session.close();
-            await this.#finishHostedLogin(state, browser, challenge, grant);
+            await this.#finishLogin(state, browser, challenge, grant);
         }
         return { status: challenge.phase, ...(challenge.message && { message: challenge.message }),
-            ...(challenge.session.stage && { stage: challenge.session.stage }) };
+            ...(challenge.grant && { steamId: challenge.grant.steamId }),
+            ...(challenge.session?.stage && { stage: challenge.session.stage }) };
     }
 
 
-    async #finishHostedLogin(state, browser, challenge, grant) {
+    async #finishLogin(state, browser, challenge, grant) {
         const { guildId, userId } = challenge;
         const key = accountKey(userId);
         try {

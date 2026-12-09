@@ -203,9 +203,11 @@ A **tracker** is a Discord message that shows live server time, player count, te
 
 Discord admins can use `/rust` right away. Use `/rust manage` to give other Discord roles access.
 
-1. **Sign in.** Run `/rust login`, open **Link Rust+ account**, and follow the Steam sign-in prompts. Scan the QR code with the Steam mobile app.
+1. **Sign in.** Run `/rust login`. Choose **Sign in on bot server** to scan a Steam QR code, or **Sign in on this computer** to use Chrome on your own device. Follow the Facepunch and Steam prompts.
 2. **Pair your server.** Run `/rust pair` in the Discord channel where you want the tracker. Within ten minutes, choose **Rust+ → Pair with Server** in game. Your tracker appears in that channel.
 3. **Pair your devices.** Choose **Pair** on a Storage Monitor, Smart Switch, or Smart Alarm in game. Teammates who sign in and pair the same server can add devices to the same tracker.
+
+For **Sign in on this computer**, the page guides you through installing this bot's Chrome extension once: download and unzip it, open `chrome://extensions`, enable **Developer mode**, and choose **Load unpacked** with the extracted folder. Return to the sign-in page to continue automatically, then confirm the Steam account shown after signing in. The extension's source is in [extensions/rustplus-login](extensions/rustplus-login). This option works with both a hosted bot and local Windows testing.
 
 ### Manage devices and alerts
 

@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Inq Rust+ sign-in",
+  "version": "1.0.0",
+  "description": "Connect your Rust+ account to your Discord bot using Steam in your own browser.",
+  "permissions": ["storage", "alarms", "webRequest", "declarativeNetRequestWithHostAccess"],
+  "host_permissions": ["https://inq.name/*", "https://companion-rust.facepunch.com/*"],
+  "background": { "service_worker": "worker.js" },
+  "content_scripts": [
+    {
+      "matches": ["https://inq.name/rust/login/*"],
+      "js": ["bridge.js"],
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["https://companion-rust.facepunch.com/*"],
+      "js": ["companion.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
