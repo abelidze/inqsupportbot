@@ -221,13 +221,18 @@ The same page also offers **Sign-in without extension**. Read the location warni
 
 Pair in another channel to add a linked tracker. It shares the team's devices but has its own alert settings. Deleting the last tracker stops monitoring that team on that server.
 
+Each tracker follows the player who created it. If two creators move to different Rust teams, their trackers follow them separately. If the creator unlinks or their pairing stops working, the tracker follows another paired teammate.
+
+- **Transfer team leadership.** In `/rust edit`, choose **Transfer leadership** and select a teammate. Anyone with Rust command access can request a transfer. The bot uses the current leader’s pairing when available, or another paired teammate’s. The Rust server decides whether to allow it.
+- **Unlink your account.** Use `/rust login remove:True` to remove your Rust+ sign-in and server pairings across all guilds. If a tracker runs out of paired players, it freezes. An authorized user can run `/rust pair`, select the frozen tracker, and pair in game to reuse its message.
+
 ### Highlight teammates by Discord role
 
-Select a linked player's Rust name to open their Discord profile. Players paired with Rust+ appear in ***bold italic***.
+The tracker shows Rust names in monospace and paired players in **bold**. Select a linked name or the Discord mention beside it to open the player's profile.
 
 Open `/rust edit` → **Team role groups** and select the Discord roles for a group. The first matching group sets the player's emoji. Turn on **Show separately online** to list that group's online members together. Offline teammates share one list.
 
-Use **Name and emoji** for a group's marker or **Warning emoji** for linked teammates who match no group. Both accept emoji like 🤡, shortcodes like `:clown:`, and custom emoji like `<:hammer:123456789012345678>`. These settings apply only to this tracker. [Preview a tracker with 64 teammates](assets/rustplus-team-preview.html).
+Use **Name and emoji** for a group's marker or **Warning emoji** for linked teammates who match no group. Both accept emoji like 🤡, shortcodes like `:clown:`, and custom emoji like `<:hammer:123456789012345678>`. These settings apply only to this tracker. [Preview a tracker with 64 teammates](assets/tracker-preview.html).
 
 ### In Rust team chat
 

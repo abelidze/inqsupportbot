@@ -2,7 +2,7 @@ import { isIP } from 'node:net';
 import { RustPlusError } from './rustplus.js';
 import itemCatalog from '../assets/items.json' with { type: 'json' };
 
-const MAX_ENTITY_ID = (1n << 64n) - 1n;
+const MAX_UINT64 = (1n << 64n) - 1n;
 export const RUST_COMMANDS = new Set(['time', 'pop', 'online', 'upkeep', 'connect', 'timer', 'help']);
 export const MAX_DEVICE_ALIASES_LENGTH = 256;
 const ITEM_ICONS = new Set(itemCatalog.filter(([, , , icon = true]) => icon).map(([id]) => id));
@@ -60,7 +60,7 @@ export function commandAliases(value) {
     return [...new Set((value ?? '').split(',').map(name => name.trim().normalize('NFC').toLowerCase()).filter(Boolean))];
 }
 
-function usedCommands(devices, builtinAliases = {}) {
+export function usedCommands(devices, builtinAliases = {}) {
     const used = new Set(RUST_COMMANDS);
     for (const value of [...devices.map(device => device.alias), ...Object.values(builtinAliases)]) {
         for (const alias of commandAliases(value)) used.add(alias);
@@ -138,7 +138,7 @@ export function updateRustPlusDevice(device, changes, devices, builtinAliases) {
     return { ...device, name, alias, action, favorite, notifications, image: imageUrl, iconItemId, alertRoleIds };
 }
 
-export function parseEntityId(value) {
+export function parseUint64Id(value) {
     if (typeof value === 'number' && !Number.isSafeInteger(value)) {
         return null;
     }
@@ -147,8 +147,10 @@ export function parseEntityId(value) {
         return null;
     }
     const id = BigInt(text);
-    return id > 0n && id <= MAX_ENTITY_ID ? id.toString() : null;
+    return id > 0n && id <= MAX_UINT64 ? id.toString() : null;
 }
+
+export { parseUint64Id as parseEntityId };
 
 export function parsePairingNotification(data) {
     if (Array.isArray(data?.appData)) {

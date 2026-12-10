@@ -5,7 +5,7 @@ import storage from '../storage.js';
 import { RustPlusError } from '../api/rustplus.js';
 import { hasRustAccess } from '../api/rustplus-access.js';
 import { inspectRustPlusPairing } from '../api/rustplus-team.js';
-import { ENTITY_TYPES, parseBuiltinAliases, parseEntityId, parseGameAddress, parseRustPlusAuthToken, updateRustPlusDevice, validateAlertRoleIds } from '../api/rustplus-pairing.js';
+import { commandAliases, ENTITY_TYPES, parseBuiltinAliases, parseEntityId, parseGameAddress, parseRustPlusAuthToken, updateRustPlusDevice, usedCommands, validateAlertRoleIds } from '../api/rustplus-pairing.js';
 import { completeRustPlusLogin, listenRustPlusPairings, renewRustPlusLogin, subscribeRustPlusServer } from '../api/rustplus-login.js';
 import { RustPlusLoginBrowser } from '../api/rustplus-browser.js';
 import { RustPlusSession } from './rustplus.js';
@@ -22,6 +22,8 @@ const shortId = () => randomBytes(6).toString('hex');
 const accountKey = userId => `account/${userId}`;
 const fail = message => { throw new RustPlusError('setup', message); };
 const memberIds = team => (team?.members ?? []).map(member => member.steamId?.toString()).filter(Boolean);
+const teamDevices = server => server.devices.filter(device => !device.pairedBy?.length || !server.teamMemberIds?.length
+    || device.pairedBy.some(id => server.teamMemberIds.includes(id)));
 const legacyId = value => createHash('sha256').update(value).digest('hex').slice(0, 12);
 
 export class RustPlusService {
@@ -43,7 +45,8 @@ export class RustPlusService {
         for (const name of ['accounts', 'servers', 'trackers', 'pending', 'sessions', 'challenges', 'listeners', 'subscriptions', 'widgets', 'recentCommands']) {
             this[name] = new Map();
         }
-        this.renewing = new Set();
+        this.renewing = new Map();
+        this.liveTeams = new Map();
         this.access = new Map();
         this.pairingQueue = Promise.resolve();
         this.onReady = () => this.#restore();
@@ -90,6 +93,7 @@ export class RustPlusService {
 
     #restore() {
         this.#migrate();
+        const trackedServers = new Set();
         for (const key of this.store.keys()) {
             const record = this.store.get(key);
             if (key.startsWith('account/') && key.split('/').length === 2) this.accounts.set(key, record);
@@ -97,8 +101,17 @@ export class RustPlusService {
                 const members = record.members.map(({ activeGuildIds, ...member }) => member);
                 this.servers.set(record.id, { ...record, members });
             }
-            else if (key.startsWith('tracker/') && this.client.guilds.cache.has(record.guildId)) this.trackers.set(record.id, record);
+            else if (key.startsWith('tracker/')) {
+                trackedServers.add(record.serverId);
+                if (this.client.guilds.cache.has(record.guildId)) this.trackers.set(record.id, record);
+            }
             else if (key.startsWith('pending/') && this.client.guilds.cache.has(record.guildId) && record.until >= Date.now()) this.pending.set(record.userId, record);
+        }
+        // Finish removing server tokens if the process stopped midway through a global unlink.
+        for (const server of this.servers.values()) {
+            if (!trackedServers.has(server.id)) { this.#forgetServer(server.id); continue; }
+            const members = server.members.filter(member => this.accounts.has(accountKey(member.userId)));
+            if (members.length !== server.members.length) this.#saveServer({ ...server, members }, false);
         }
         for (const key of this.accounts.keys()) this.#startListener(key);
         void this.#refreshAccess();
@@ -194,6 +207,9 @@ export class RustPlusService {
         this.client.off(discord.Events.GuildRoleDelete, this.onRoleUpdate);
         for (const listener of this.listeners.values()) listener.stop();
         for (const job of this.subscriptions.values()) job.controller.abort();
+        for (const job of this.renewing.values()) job.abort();
+        this.renewing.clear();
+        this.liveTeams.clear();
         for (const session of this.sessions.values()) session.stop();
         for (const job of this.widgets.values()) clearTimeout(job.timer);
         for (const key of this.challenges.keys()) this.#closeChallenge(key);
@@ -313,13 +329,18 @@ export class RustPlusService {
         this.store.delete(`tracker/${id}`);
         this.store.delete(`deliveries/${id}`);
         if (![...this.trackers.values()].some(entry => entry.serverId === tracker.serverId)) {
-            this.sessions.get(tracker.serverId)?.stop();
-            this.sessions.delete(tracker.serverId);
-            this.servers.delete(tracker.serverId);
-            this.store.delete(`server/${tracker.serverId}`);
-            for (const key of [...this.store.keys()]) if (key.startsWith(`shared/${tracker.serverId}/`)) this.store.delete(key);
+            this.#forgetServer(tracker.serverId);
         } else this.#syncSession(tracker.serverId);
         this.#ensureSubscriptions();
+    }
+
+    #forgetServer(id) {
+        this.sessions.get(id)?.stop();
+        this.sessions.delete(id);
+        this.liveTeams.delete(id);
+        this.servers.delete(id);
+        this.store.delete(`server/${id}`);
+        for (const key of [...this.store.keys()]) if (key.startsWith(`shared/${id}/`)) this.store.delete(key);
     }
 
     removeWidget(guildId, channelId, messageId) {
@@ -338,6 +359,23 @@ export class RustPlusService {
         url.searchParams.set('ticket', ticket);
         return { url: url.href };
     }
+
+    removeLogin(userId) {
+        const key = accountKey(userId);
+        for (const [id, challenge] of this.challenges) if (challenge.userId === userId) this.#closeChallenge(id);
+        this.#clearPending(userId);
+        this.listeners.get(key)?.stop();
+        this.listeners.delete(key);
+        this.renewing.get(key)?.abort();
+        this.renewing.delete(key);
+        this.store.delete(key);
+        this.accounts.delete(key);
+        for (const server of this.servers.values()) {
+            const members = server.members.filter(member => member.userId !== userId);
+            if (members.length !== server.members.length) this.#saveServer({ ...server, members });
+        }
+        this.#ensureSubscriptions();
+    }
     #challenge(state, phase, browser) {
         const challenge = this.challenges.get(state);
         if (!this.running || !challenge || (phase && challenge.phase !== phase) || challenge.browser !== browser || Date.now() >= challenge.until) {
@@ -351,6 +389,7 @@ export class RustPlusService {
         if (!challenge) return;
         this.challenges.delete(state);
         clearTimeout(challenge.timer);
+        challenge.registration?.abort();
         void challenge.session?.close().catch(() => {});
     }
 
@@ -462,7 +501,9 @@ export class RustPlusService {
         const key = accountKey(userId);
         try {
             if (!await this.hasAccess(guildId, userId)) fail('Rust+ access is no longer allowed in this Discord server.');
-            const result = await this.login(grant, this.accounts.get(key));
+            this.#challenge(state, 'registering', browser);
+            challenge.registration = new AbortController();
+            const result = await this.login(grant, this.accounts.get(key), { signal: challenge.registration.signal });
             this.#challenge(state, 'registering', browser);
             if (!await this.hasAccess(guildId, userId)) fail('Rust+ access is no longer allowed in this Discord server.');
             this.#challenge(state, 'registering', browser);
@@ -564,24 +605,28 @@ export class RustPlusService {
             const remaining = account.expiresAt * 1000 - now;
             if (remaining <= 0) { this.#endLogin(key, account); continue; }
             if (!account.push || remaining > 48 * 3600_000 || this.renewing.has(key) || now - (account.lastRenewAttempt || 0) < 3600_000) continue;
-            this.renewing.add(key);
+            const job = new AbortController();
+            this.renewing.set(key, job);
             this.#saveAccount(key, { ...account, lastRenewAttempt: now });
-            void this.#renewAccount(key, account).finally(() => this.renewing.delete(key));
+            void this.#renewAccount(key, account, job.signal).finally(() => {
+                if (this.renewing.get(key) === job) this.renewing.delete(key);
+            });
         }
         await this.#refreshAccess();
         this.#ensureSubscriptions();
     }
 
-    async #renewAccount(key, account) {
+    async #renewAccount(key, account, signal) {
         try {
-            const updated = await this.renew(account);
+            const updated = await this.renew(account, { signal });
             const current = this.accounts.get(key);
-            if (!this.running || current?.authToken !== account.authToken || current.push?.token !== account.push?.token) return;
+            if (signal.aborted || !this.running || current?.authToken !== account.authToken || current.push?.token !== account.push?.token) return;
             this.#saveAccount(key, { ...current, push: updated.push, authToken: updated.authToken, expiresAt: updated.expiresAt,
                 lastRenewAttempt: Date.now(), updatedAt: Date.now() });
             this.#startListener(key);
             this.#refreshAccountSessions(account);
         } catch (error) {
+            if (signal.aborted) return;
             if (error.code === 'login_required') this.#endLogin(key, account);
             else console.warn('[Rust+] Could not renew the Rust+ sign-in.');
         }
@@ -611,12 +656,14 @@ export class RustPlusService {
         if (!current.push || current.steamId !== account.steamId) fail('Rust+ push setup is pending. Try /rust pair again shortly.');
     }
 
-    async beginPair(guildId, channelId, userId) {
+    async beginPair(guildId, channelId, userId, trackerId) {
         await this.waitForPush(guildId, userId);
         if (!this.running || !await this.hasAccess(guildId, userId)) fail('You do not have access to Rust+ in this Discord server.');
         const account = this.#pairingAccount(userId);
         const since = Date.now();
-        const pending = { id: shortId(), guildId, channelId, userId, steamId: account.steamId, since, until: since + PAIR_WINDOW, entities: [] };
+        if (trackerId && !this.getTracker(guildId, channelId, trackerId)?.frozen) fail('Choose a frozen tracker in this channel.');
+        const pending = { id: shortId(), guildId, channelId, userId, steamId: account.steamId, since, until: since + PAIR_WINDOW, entities: [],
+            ...(trackerId && { trackerId }) };
         this.pending.set(userId, pending);
         this.store.set(`pending/${userId}`, pending);
     }
@@ -667,33 +714,44 @@ export class RustPlusService {
         if (String(body.playerId) !== account.steamId || !/^-?\d+$/.test(String(body.playerToken))
             || !Number.isInteger(playerToken) || playerToken < -2147483648 || playerToken > 2147483647) return;
         const existing = [...this.servers.values()].filter(server => server.relayServerId === body.id);
+        const selected = pending?.trackerId && this.getTracker(pending.guildId, pending.channelId, pending.trackerId);
+        if (pending?.trackerId && (!selected?.frozen || selected.relayServerId !== body.id)) return;
         if (!pending && !existing.some(server => server.members.some(member => member.userId === account.userId && member.steamId === account.steamId))) return;
         if (pending && !await this.hasAccess(pending.guildId, account.userId)) { this.#clearPending(account.userId); return; }
         const credentials = { relayServerId: body.id, steamId: account.steamId, playerToken, authToken: account.authToken };
         const proof = await this.inspect(credentials);
         const valid = () => this.running && this.accounts.get(accountKey(account.userId))?.steamId === account.steamId
             && this.accounts.get(accountKey(account.userId))?.authToken === account.authToken
-            && (!pending || this.pending.get(account.userId)?.id === pending.id);
+            && (!pending || this.pending.get(account.userId)?.id === pending.id)
+            && (!selected || this.getTracker(pending.guildId, pending.channelId, selected.id)?.frozen);
         if (!valid()) return;
         const incoming = memberIds(proof.teamInfo);
-        let server;
+        if (incoming.length && !incoming.includes(account.steamId)) return;
+        if (!incoming.length) incoming.push(account.steamId);
         for (const entry of existing) {
-            const same = entry.members.find(member => member.steamId === account.steamId);
-            const baseline = entry.teamMemberIds ?? [];
-            const sameTeam = !baseline.length || (baseline.length === 1
-                ? baseline[0] === account.steamId && incoming.every(id => id === account.steamId)
-                : incoming.some(id => id !== account.steamId && baseline.includes(id)));
-            if (same && sameTeam) { server = entry; break; }
-            for (const peer of this.#credentials(entry.id)?.players ?? []) {
-                if (peer.steamId === account.steamId || !incoming.includes(peer.steamId)
-                    || !await this.sessions.get(entry.id)?.verifyPlayer(peer.steamId)) continue;
-                const other = await this.inspect({ ...peer, relayServerId: body.id });
-                if (!valid()) return;
-                if (other.info?.wipeTime === proof.info?.wipeTime && memberIds(other.teamInfo).includes(account.steamId)
-                    && other.teamInfo?.leaderSteamId?.toString() === proof.teamInfo?.leaderSteamId?.toString()) { server = entry; break; }
+            if (this.#credentials(entry.id)?.players.some(player => player.userId === account.userId && player.steamId === account.steamId)) {
+                this.#playerTeam(entry.id, proof.teamInfo, account.steamId, proof.info?.wipeTime);
             }
-            if (server) break;
         }
+        let server;
+        for (const entry of this.servers.values()) {
+            if (entry.relayServerId !== body.id) continue;
+            const credentials = this.#credentials(entry.id);
+            if (!credentials || !incoming.includes(credentials.followSteamId)) continue;
+            if (credentials.followSteamId === account.steamId) { server = entry; break; }
+            const peer = credentials.players.find(player => player.steamId === credentials.followSteamId);
+            const other = await this.inspect({ ...peer, relayServerId: body.id });
+            if (!valid()) return;
+            if (this.#credentials(entry.id)?.followSteamId === peer.steamId && other.info?.wipeTime === proof.info?.wipeTime
+                && memberIds(other.teamInfo).includes(account.steamId)
+                && other.teamInfo?.leaderSteamId?.toString() === proof.teamInfo?.leaderSteamId?.toString()) { server = entry; break; }
+        }
+        const former = selected && this.servers.get(selected.serverId);
+        const returning = former && former.wipeTime === proof.info?.wipeTime && former.teamMemberIds?.includes(account.steamId)
+            && (selected.ownerId === account.userId || former.members.some(member => member.userId === account.userId && member.steamId === account.steamId));
+        if (!server && returning && !this.#credentials(former.id)) server = former;
+        const anchor = server && this.#credentials(server.id)?.followSteamId;
+        const sameGroup = () => !server || (this.servers.has(server.id) && this.#credentials(server.id)?.followSteamId === anchor);
         if (!pending && !server) return;
         if (server && !pending && !await this.#canContribute(server, account)) return;
         if (pending && (!await this.hasAccess(pending.guildId, account.userId) || !valid())) return;
@@ -711,22 +769,23 @@ export class RustPlusService {
             commandPrefix: '!', connectAddress: address, mainTcId: null, removedDevices: {}, pairedAt: receivedAt, wipeTime: proof.info?.wipeTime,
             ...server, members: [...(server?.members ?? []).filter(entry => entry.userId !== member.userId), member],
             teamMemberIds: incoming.length ? incoming : [account.steamId], teamLeaderSteamId: proof.teamInfo?.leaderSteamId?.toString() ?? null };
-        let tracker = pending && [...this.trackers.values()].find(entry => entry.guildId === pending.guildId
-            && entry.channelId === pending.channelId && entry.serverId === group.id);
+        let tracker = selected ? { ...this.trackers.get(selected.id), serverId: group.id, followSteamId: account.steamId,
+            ...(!returning && { deviceSettings: {} }) } : pending && this.#serverTrackers(group.id).find(entry =>
+                entry.guildId === pending.guildId && entry.channelId === pending.channelId && entry.followSteamId !== null);
         if (pending && !tracker) {
             tracker = { id: shortId(), serverId: group.id, guildId: pending.guildId, channelId: pending.channelId,
-                ownerId: account.userId, alertRoleIds: [], deviceSettings: group.mainTcId ? { [group.mainTcId]: { notifications: true } } : {} };
+                ownerId: account.userId, followSteamId: account.steamId, alertRoleIds: [], deviceSettings: group.mainTcId ? { [group.mainTcId]: { notifications: true } } : {} };
             const preview = { status: 'connecting', serverName: group.name, info: proof.info, team: proof.teamInfo?.members ?? [],
                 devices: [], mainTc: null, connectAddress: group.connectAddress };
             const messageId = await this.ui.createTracker(tracker.guildId, tracker.channelId, preview);
             const allowed = await this.hasAccess(tracker.guildId, account.userId);
-            if (!valid() || (server && !this.servers.has(server.id)) || !allowed) {
+            if (!valid() || !sameGroup() || !allowed) {
                 await this.ui.deleteTracker?.(tracker.guildId, tracker.channelId, messageId);
                 return;
             }
             tracker.widgetMessageId = messageId;
         }
-        if (!valid()) return;
+        if (!valid() || !sameGroup()) return;
         if (server) {
             const latest = this.servers.get(server.id);
             if (!latest) return;
@@ -735,6 +794,10 @@ export class RustPlusService {
         }
         this.#saveServer(group, false);
         if (tracker) this.#saveTracker(tracker, false);
+        if (former && former.id !== group.id) {
+            if (this.#serverTrackers(former.id).length) this.#syncSession(former.id);
+            else this.#forgetServer(former.id);
+        }
         if (pending) this.#clearPending(account.userId);
         this.#syncSession(group.id);
         for (const queued of pending?.entities ?? []) if (queued.body.id === body.id) {
@@ -774,31 +837,144 @@ export class RustPlusService {
         return { ...device, notifications: device.kind !== 'storage', ...tracker.deviceSettings?.[device.id] };
     }
 
-    #credentials(serverId) {
-        const server = this.servers.get(serverId);
-        if (!server) return null;
-        const trackers = [...this.trackers.values()].filter(tracker => tracker.serverId === serverId);
-        if (!trackers.length) return null;
-        const players = server.members.flatMap(member => {
+    #serverTrackers(serverId) {
+        return [...this.trackers.values()].filter(tracker => tracker.serverId === serverId);
+    }
+
+    #hasCredentials(member) {
+        const account = this.accounts.get(accountKey(member.userId));
+        return member.playerToken != null && account?.steamId === member.steamId && account.authToken && account.expiresAt * 1000 > Date.now();
+    }
+
+    #players(server, trackers) {
+        return server.members.flatMap(member => {
             const account = this.accounts.get(accountKey(member.userId));
-            if (!account?.authToken || account.steamId !== member.steamId || account.expiresAt * 1000 <= Date.now()
+            if (!this.#hasCredentials(member)
                 || !member.guildIds.some(guildId => this.access.get(`${guildId}/${member.userId}`)?.allowed
                     && trackers.some(tracker => tracker.guildId === guildId))) return [];
             return [{ userId: member.userId, steamId: member.steamId, playerToken: member.playerToken,
                 authToken: account.authToken, expiresAt: account.expiresAt, pairedAt: member.pairedAt }];
         });
-        if (!players.length) return null;
-        return { ...server, players,
-            devices: server.devices.map(device => ({ ...device, notifications: trackers.some(tracker => this.#deviceView(tracker, device).notifications) })) };
+    }
+
+    #followPlayer(tracker, server, players) {
+        if (tracker.followSteamId === null) return;
+        return players.find(player => player.userId === tracker.ownerId)
+            ?? players.find(player => player.steamId === tracker.followSteamId)
+            ?? players.find(player => server.teamMemberIds?.includes(player.steamId));
+    }
+
+    #playerTeam(serverId, team, steamId, wipeTime) {
+        if (!team) {
+            if (this.liveTeams.get(serverId)?.steamId === steamId) this.liveTeams.delete(serverId);
+            return;
+        }
+        const server = this.servers.get(serverId);
+        const anchor = this.#credentials(serverId)?.followSteamId;
+        if (!anchor) return;
+        const roster = memberIds(team);
+        if (!roster.length) roster.push(steamId); // Rust reports no team for a solo player.
+        if (!roster.includes(steamId)) return;
+        const leader = team.leaderSteamId?.toString() ?? null;
+        // Rejoin a shared session only when both players' live rosters agree.
+        for (const [id, other] of this.liveTeams) {
+            if (id === serverId || other.relayServerId !== server.relayServerId || !wipeTime || other.wipeTime !== wipeTime
+                || Date.now() - other.at > 65_000 || other.leader !== leader || !other.roster.includes(steamId)
+                || !roster.includes(other.steamId) || this.#credentials(id)?.followSteamId !== other.steamId) continue;
+            this.#moveTeam(server, this.servers.get(id), roster, leader, wipeTime);
+            return;
+        }
+        if (steamId !== anchor) {
+            if (!roster.includes(anchor) && this.#serverTrackers(serverId).some(tracker => tracker.followSteamId === steamId)) {
+                this.#moveTeam(server, null, roster, leader, wipeTime);
+            }
+            return;
+        }
+        this.liveTeams.set(serverId, { relayServerId: server.relayServerId, steamId, roster, leader, wipeTime, at: Date.now() });
+        if (JSON.stringify(server.teamMemberIds) !== JSON.stringify(roster) || server.teamLeaderSteamId !== leader) {
+            this.#saveServer({ ...server, teamMemberIds: roster, teamLeaderSteamId: leader });
+        }
+    }
+
+    #moveTeam(from, destination, roster, leader, wipeTime) {
+        const ids = new Set(roster);
+        const trackers = this.#serverTrackers(from.id).filter(tracker => ids.has(tracker.followSteamId));
+        const members = from.members.filter(member => ids.has(member.steamId));
+        if (!members.length || (!trackers.length && !destination)) return;
+        const to = destination ?? { ...from, id: shortId(), members: [], devices: [], mainTcId: null };
+        const combined = new Map(to.members.map(member => [member.userId, member]));
+        const movingPlayers = new Set(members.map(member => member.steamId));
+        for (const member of members) {
+            const old = combined.get(member.userId);
+            combined.set(member.userId, old ? { ...(old.serverUpdatedAt > member.serverUpdatedAt ? old : member),
+                guildIds: [...new Set([...old.guildIds, ...member.guildIds])] } : member);
+        }
+        const devices = new Map(to.devices.map(device => [device.id, device]));
+        const commands = usedCommands(to.devices, to.commandAliases);
+        const remainingDevices = [];
+        for (const device of from.devices) {
+            const moved = device.pairedBy?.filter(id => movingPlayers.has(id)) ?? [];
+            const stayed = device.pairedBy?.filter(id => !movingPlayers.has(id)) ?? [];
+            if (moved.length) {
+                const existing = devices.get(device.id);
+                const aliases = existing ? [] : commandAliases(device.alias).filter(alias => !commands.has(alias));
+                for (const alias of aliases) commands.add(alias);
+                devices.set(device.id, { ...(existing ?? { ...device, alias: aliases.join(', ') }),
+                    pairedBy: [...new Set([...(existing?.pairedBy ?? []), ...moved])] });
+            }
+            if (!moved.length || stayed.length) remainingDevices.push(moved.length ? { ...device, pairedBy: stayed } : device);
+        }
+        const mainTcId = to.mainTcId ?? (devices.has(from.mainTcId) ? from.mainTcId : null);
+        const removedDevices = { ...to.removedDevices };
+        for (const [id, time] of Object.entries(from.removedDevices ?? {})) removedDevices[id] = Math.max(removedDevices[id] ?? 0, time);
+        this.#saveServer({ ...to, members: [...combined.values()], devices: [...devices.values()], mainTcId, removedDevices,
+            teamMemberIds: roster, teamLeaderSteamId: leader, wipeTime }, false);
+        for (const tracker of trackers) this.#saveTracker({ ...tracker, serverId: to.id }, false);
+        if (this.#serverTrackers(from.id).length) {
+            this.#saveServer({ ...from, members: from.members.filter(member => !ids.has(member.steamId)), devices: remainingDevices,
+                mainTcId: remainingDevices.some(d => d.id === from.mainTcId) ? from.mainTcId : null,
+                teamMemberIds: (from.teamMemberIds ?? []).filter(id => !ids.has(id)) }, false);
+            this.#syncSession(from.id);
+        } else {
+            const timers = this.store.get(`shared/${from.id}/timers`);
+            if (destination && timers?.length) {
+                const key = `shared/${to.id}/timers`;
+                const merged = new Map((this.store.get(key) ?? []).map(timer => [timer.id, timer]));
+                for (const timer of timers) merged.set(timer.id, { ...timer, sessionId: to.id });
+                this.store.set(key, [...merged.values()]);
+            }
+            this.#forgetServer(from.id);
+        }
+        this.#syncSession(to.id);
+    }
+
+    #credentials(serverId) {
+        const server = this.servers.get(serverId);
+        if (!server) return null;
+        const trackers = this.#serverTrackers(serverId);
+        const players = this.#players(server, trackers);
+        const followed = trackers.map(tracker => this.#followPlayer(tracker, server, players)).find(Boolean);
+        if (!followed) return null;
+        return { ...server, players, followSteamId: followed.steamId,
+            devices: teamDevices(server).map(device => ({ ...device, notifications: trackers.some(tracker => this.#deviceView(tracker, device).notifications) })) };
     }
 
     #syncSession(serverId) {
         if (!this.running) return;
         const server = this.servers.get(serverId);
         if (!server) return;
+        const trackers = this.#serverTrackers(serverId);
+        const players = this.#players(server, trackers);
+        for (const tracker of trackers) {
+            const follow = this.#followPlayer(tracker, server, players);
+            // A pending Discord role lookup must not permanently freeze a valid pairing.
+            if (!follow && this.#followPlayer(tracker, server, server.members.filter(member => this.#hasCredentials(member)))) continue;
+            if (tracker.followSteamId !== (follow?.steamId ?? null)) this.#saveTracker({ ...tracker, followSteamId: follow?.steamId ?? null }, false);
+        }
         if (!this.#credentials(serverId)) {
             this.sessions.get(serverId)?.stop();
             this.sessions.delete(serverId);
+            this.liveTeams.delete(serverId);
         } else if (this.sessions.has(serverId)) this.sessions.get(serverId).refresh();
         else {
             const session = this.createSession({
@@ -808,16 +984,15 @@ export class RustPlusService {
                 onUpdate: () => this.#updateServerWidgets(serverId),
                 onStorageType: (id, isCupboard) => this.#storageType(serverId, id, isCupboard),
                 onStorageMissing: id => this.#storageMissing(serverId, id),
-                onTeam: (teamInfo, eligibleSteamIds = []) => {
+                onTeam: (team, steamId, wipeTime) => this.#playerTeam(serverId, team, steamId, wipeTime),
+                onInvalidPlayer: (player, code) => {
                     const current = this.servers.get(serverId);
-                    if (!current || !teamInfo) return;
-                    const roster = memberIds(teamInfo);
-                    if (!roster.length && !eligibleSteamIds.length) return;
-                    const teamMemberIds = roster.length ? roster : eligibleSteamIds;
-                    const teamLeaderSteamId = teamInfo?.leaderSteamId?.toString() ?? null;
-                    if (JSON.stringify(current.teamMemberIds) !== JSON.stringify(teamMemberIds) || current.teamLeaderSteamId !== teamLeaderSteamId) {
-                        this.#saveServer({ ...current, teamMemberIds, teamLeaderSteamId }, false);
-                    }
+                    const account = this.accounts.get(accountKey(player.userId));
+                    if (!current || account?.authToken !== player.authToken) return;
+                    if (code === 'login_required') return this.#endLogin(accountKey(player.userId), account);
+                    const members = current.members.map(member => member.userId === player.userId && member.playerToken === player.playerToken
+                        ? { ...member, playerToken: null } : member);
+                    this.#saveServer({ ...current, members });
                 },
                 onWipe: wipeTime => {
                     const current = this.servers.get(serverId);
@@ -867,7 +1042,8 @@ export class RustPlusService {
         const results = await Promise.allSettled(trackers.map(async tracker => {
             const current = this.trackers.get(tracker.id);
             const server = this.servers.get(serverId);
-            if (!current || !server) return;
+            const binding = current && this.getTracker(current.guildId, current.channelId, current.id);
+            if (!binding || binding.frozen || binding.waitingForTeam || !server) return;
             const device = options.deviceId && server.devices.find(entry => entry.id === options.deviceId);
             if (options.deviceId && (!device || !this.#deviceView(current, device).notifications)) return;
             const key = `deliveries/${tracker.id}`;
@@ -890,20 +1066,24 @@ export class RustPlusService {
         if (tracker?.guildId !== guildId || tracker.channelId !== channelId) return null;
         const server = this.servers.get(tracker.serverId);
         if (!server) return null;
-        return { ...tracker, name: server.name, serverName: server.name, relayServerId: server.relayServerId,
+        const followed = this.#followPlayer(tracker, server, this.#players(server, this.#serverTrackers(server.id)));
+        const waitingForTeam = Boolean(followed && server.teamMemberIds?.length && !server.teamMemberIds.includes(followed.steamId));
+        return { ...tracker, frozen: !followed, waitingForTeam, name: server.name, serverName: server.name, relayServerId: server.relayServerId,
             commandPrefix: server.commandPrefix, commandAliases: server.commandAliases, connectAddress: server.connectAddress, mainTcId: server.mainTcId,
             wipeTime: server.wipeTime, pairedAt: server.pairedAt,
             members: server.members.map(({ userId, steamId }) => ({ userId, steamId })),
-            devices: server.devices.map(device => this.#deviceView(tracker, device)) };
+            devices: followed && !waitingForTeam ? teamDevices(server).map(device => this.#deviceView(tracker, device)) : [] };
     }
 
     getSnapshot(guildId, channelId, trackerId) {
         const tracker = this.getTracker(guildId, channelId, trackerId);
         if (!tracker) return null;
+        if (tracker.frozen || tracker.waitingForTeam) return { status: tracker.frozen ? 'frozen' : 'checking_team',
+            serverName: tracker.name, trackerId: tracker.id, devices: [], team: [], mainTc: null };
         const snapshot = this.sessions.get(tracker.serverId)?.snapshot();
         if (!snapshot) return { status: 'login_required', serverName: tracker.name, devices: tracker.devices, team: [], mainTc: null };
         const settings = new Map(tracker.devices.map(device => [device.id, device]));
-        const devices = snapshot.devices.map(device => ({ ...device, ...settings.get(device.id) }));
+        const devices = snapshot.devices.filter(device => settings.has(device.id)).map(device => ({ ...device, ...settings.get(device.id) }));
         const paired = tracker.members.filter(member => this.accounts.get(accountKey(member.userId))?.steamId === member.steamId);
         const team = this.teamRoles.decorate(snapshot.team, this.client.guilds.cache.get(guildId), tracker.teamRoles, paired);
         return { ...snapshot, team, teamRoles: tracker.teamRoles, devices, mainTc: devices.find(device => device.id === tracker.mainTcId) ?? null };
@@ -949,12 +1129,14 @@ export class RustPlusService {
         const tracker = this.trackers.get(trackerId);
         const server = tracker && this.servers.get(tracker.serverId);
         if (tracker?.guildId !== guildId || tracker.channelId !== channelId || !server) fail('Choose a server tracker in this channel.');
+        const binding = this.getTracker(guildId, channelId, trackerId);
+        if (binding.frozen || binding.waitingForTeam) fail('Wait for a paired player or reconnect this tracker with /rust pair.');
         return { tracker, server };
     }
 
     #device(guildId, channelId, trackerId, id) {
         const { tracker, server } = this.#tracker(guildId, channelId, trackerId);
-        const device = server.devices.find(entry => entry.id === id);
+        const device = teamDevices(server).find(entry => entry.id === id);
         if (!device) fail('Choose a device paired to this server.');
         return { tracker, server, device };
     }
@@ -1032,16 +1214,28 @@ export class RustPlusService {
         this.#saveServer({ ...server, devices: server.devices.map(entry => entry.id === id ? shared : entry) });
     }
 
+    #controlCurrent(tracker, server, session, userId) {
+        const current = this.getTracker(tracker.guildId, tracker.channelId, tracker.id);
+        return this.running && this.sessions.get(server.id) === session && current?.serverId === server.id
+            && current.widgetMessageId === tracker.widgetMessageId && current.wipeTime === server.wipeTime && !current.frozen && !current.waitingForTeam
+            && (!userId || this.access.get(`${tracker.guildId}/${userId}`)?.allowed);
+    }
+
+    async transferLeadership(guildId, channelId, trackerId, userId, target) {
+        const { tracker, server } = this.#tracker(guildId, channelId, trackerId);
+        const session = this.sessions.get(server.id);
+        if (!await this.hasAccess(guildId, userId)) fail('You do not have access to Rust+ in this Discord server.');
+        if (!session || !this.#controlCurrent(tracker, server, session, userId)) fail('Wait for this tracker to reconnect.');
+        await session.transferLeadership(target, () => this.#controlCurrent(tracker, server, session, userId));
+    }
+
     async setSwitch(guildId, channelId, trackerId, id, enabled, userId) {
         const { tracker, server, device } = this.#device(guildId, channelId, trackerId, id);
         const session = this.sessions.get(server.id);
         if (device.kind !== 'switch' || typeof enabled !== 'boolean') fail('Choose a paired Smart Switch and turn it on or off.');
         if (userId && !await this.hasAccess(guildId, userId)) fail('You do not have access to Rust+ in this Discord server.');
         if (!session) fail('Wait for the Rust server to connect before controlling devices.');
-        const isCurrent = () => this.running && this.sessions.get(server.id) === session
-            && this.trackers.get(trackerId)?.widgetMessageId === tracker.widgetMessageId
-            && this.trackers.get(trackerId)?.serverId === server.id && this.servers.get(server.id)?.wipeTime === server.wipeTime
-            && (!userId || this.access.get(`${guildId}/${userId}`)?.allowed);
+        const isCurrent = () => this.#controlCurrent(tracker, server, session, userId);
         const actual = await session.setSwitch(id, enabled, userId, isCurrent);
         const current = this.trackers.get(trackerId);
         if (this.sessions.get(server.id) !== session || current?.serverId !== server.id || current.widgetMessageId !== tracker.widgetMessageId

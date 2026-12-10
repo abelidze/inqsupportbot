@@ -1,8 +1,7 @@
 const names = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
 
-// These characters can end a masked link or become formatting inside its label.
-// Ordinary punctuation, including single pipes and underscores in usernames, stays literal.
-const needsPlainName = /[\\[\]`*]|\|\||~~|__|(?<![\p{L}\p{N}])_|_(?![\p{L}\p{N}])/u;
+// Discord reads the link brackets before its inline code. Allow plain text and balanced clan tags.
+const linkableName = /^(?:[^\[\]\\]|\[[^\[\]\\]*\](?!\())+$/u;
 
 function nameLabel(name, limit) {
     const chars = [...String(name || 'Unknown').replace(/\s+/gu, ' ').trim()];
@@ -16,21 +15,26 @@ function plainName(text) {
         .replace(/\b(https?:|www\.|discord\.gg\/)/giu, '$1\u200b');
 }
 
+function codeName(text) {
+    if (!text.includes('`')) return '`' + text + '`';
+    // Two backticks delimit inline code. Keep literal backticks apart from each other and the delimiters.
+    const literal = text.replace(/`(?=`)/g, '`\u200b').replace(/^`/, '\u200b`').replace(/`$/, '`\u200b');
+    return '``' + literal + '``';
+}
+
 function memberText(member, settings, limit, mentions, sectionGroup) {
     const linked = /^\d{17,20}$/.test(member.discordId);
     const group = linked && member.roleGroup;
     const warning = linked && member.roleMismatch && settings.groups?.length ? settings.warningEmoji || '⚠️' : '';
     const emoji = group && group !== sectionGroup ? group.emoji : warning;
     const afk = member.online && member.afk ? '💤 ' : '';
-    const raw = nameLabel(member.name, limit || 12);
-    let name = plainName(raw);
-    if (linked) {
-        const profile = 'https://discord.com/users/' + member.discordId;
-        if (mentions) name = (limit ? name + ' ' : '') + '<@' + member.discordId + '>';
-        else if (needsPlainName.test(raw)) name += ' [↗](' + profile + ')';
-        else name = '[' + raw + '](' + profile + ')';
-    }
-    if (member.paired) name = '***' + name + '***';
+    const raw = nameLabel(member.name, limit);
+    const useProfileLink = linked && !mentions && linkableName.test(raw);
+    // Keep adjacent stars in a nickname from closing the paired player’s bold formatting.
+    let name = codeName(member.paired ? raw.replace(/\*(?=\*)/g, '*\u200b') : raw);
+    if (useProfileLink) name = '[' + name + '](https://discord.com/users/' + member.discordId + ')';
+    if (member.paired) name = '**' + name + '**';
+    if (linked && !useProfileLink) name += ' <@' + member.discordId + '>';
     const killer = member.killerName && limit > 6 ? ' (' + plainName(nameLabel(member.killerName, limit === 64 ? 64 : 8)) + ')' : '';
     return afk + (emoji ? emoji + ' ' : '') + name + (member.alive === false ? ' 💀' + killer : '');
 }
@@ -80,7 +84,7 @@ function packSection(section, settings, limit, mentions, budget) {
 export function rosterText(team, settings = {}, budget) {
     const sections = rosterSections(team, settings);
     // Preserve Rust names first. Native mentions use less space and still open the profile.
-    for (const [limit, mentions] of [[64, false], [24, false], [12, false], [12, true], [6, true], [0, true]]) {
+    for (const [limit, mentions] of [[64, false], [24, false], [12, false], [12, true], [6, true], [3, true]]) {
         const online = packSection(sections[0], settings, limit, mentions, budget);
         if (online.shown < sections[0].count) continue;
         const remaining = budget - online.text.length - 2;
@@ -91,7 +95,7 @@ export function rosterText(team, settings = {}, budget) {
     const more = count => '… ' + count + ' more teammates';
     const headers = sections.reduce((sum, section) => sum + section.heading.length + 1, 0);
     const available = budget - headers - more(team.length).length - 3;
-    const results = sections.map(section => packSection(section, settings, 0, true,
+    const results = sections.map(section => packSection(section, settings, 3, true,
         section.heading.length + 1 + Math.floor(available * section.count / team.length)));
     const omitted = team.length - results.reduce((sum, result) => sum + result.shown, 0);
     return results.map(result => result.text).join('\n\n') + '\n' + more(omitted);

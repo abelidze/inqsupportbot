@@ -52,7 +52,7 @@ function timerDuration(value) {
 
 export class RustPlusSession {
     constructor({
-        settings = {}, sessionId, getCredentials, store, notify, onUpdate, onWipe, onStorageType, onStorageMissing, onTeam, recentCommands = new Map(),
+        settings = {}, sessionId, getCredentials, store, notify, onUpdate, onWipe, onStorageType, onStorageMissing, onTeam, onInvalidPlayer, recentCommands = new Map(),
         createRelay = (credentials) => new RustPlusClient(credentials), alarmMatchDelayMs = 1500,
     }) {
         this.sessionId = sessionId;
@@ -64,6 +64,7 @@ export class RustPlusSession {
         this.onStorageType = onStorageType;
         this.onStorageMissing = onStorageMissing;
         this.onTeam = onTeam;
+        this.onInvalidPlayer = onInvalidPlayer;
         this.alarmCooldown = (settings.alarmCooldownSeconds ?? 60) * 1000;
         this.createRelay = createRelay;
         this.status = 'Waiting for Rust+ pairing.';
@@ -106,7 +107,7 @@ export class RustPlusSession {
             this.alarmTriggers.clear();
             this.deaths.clear();
         }
-        if (old?.relayServerId !== next?.relayServerId) {
+        if (old?.relayServerId !== next?.relayServerId || old?.followSteamId !== next?.followSteamId) {
             this.#closeRelay();
             this.devices.clear();
             this.info = null;
@@ -159,6 +160,7 @@ export class RustPlusSession {
         return {
             status: this.status, serverName: this.serverName || this.credentials?.name,
             online: Boolean(this.online), lastSync: this.lastSync ?? null,
+            leaderSteamId: this.online ? this.team?.leaderSteamId?.toString() : null,
             team: (this.online ? this.team?.members ?? [] : []).map((member) => {
                 const steamId = member.steamId?.toString() ?? null;
                 const activity = this.teamActivity.get(steamId);
@@ -302,7 +304,7 @@ export class RustPlusSession {
                 this.#closeRelay();
                 this.#setStatus('Connecting to the Rust+ relay.');
                 relay = new RustPlusTeamClient(this.getCredentials, {
-                    createRelay: this.createRelay, onTeam: this.onTeam,
+                    createRelay: this.createRelay, onTeam: this.onTeam, onInvalidPlayer: this.onInvalidPlayer,
                 });
                 this.relay = relay;
                 relay.on('broadcast', (broadcast) => this.#onBroadcast(relay, broadcast));
@@ -373,6 +375,7 @@ export class RustPlusSession {
     #closeRelay() {
         const relay = this.relay;
         this.relay = null;
+        if (relay) this.onTeam?.(null, relay.followSteamId);
         this.online = false;
         this.team = null;
         this.teamActivity.clear();
@@ -757,6 +760,19 @@ export class RustPlusSession {
         const device = this.devices.get(id);
         if (typeof enabled !== 'boolean' || device?.kind !== 'switch') throw new RustPlusError('device', 'Choose a paired Smart Switch.');
         return this.#writeSwitch(this.relay, device, enabled, isCurrent, userId);
+    }
+
+    async transferLeadership(target, isCurrent) {
+        const relay = this.relay;
+        if (!this.online || !relay?.connected) throw new RustPlusError('offline', 'Wait for Rust+ to reconnect before transferring leadership.');
+        if (this.transferringLeader) throw new RustPlusError('busy', 'A leadership transfer is already in progress.');
+        this.transferringLeader = true;
+        try {
+            await relay.transferLeadership(target, () => relay === this.relay && this.online && isCurrent());
+        } finally {
+            this.transferringLeader = false;
+            this.refresh();
+        }
     }
 
     async #writeSwitch(relay, device, enabled, isCurrent, userId) {

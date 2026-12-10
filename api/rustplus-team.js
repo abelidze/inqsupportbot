@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { RustPlusClient, RustPlusError } from './rustplus.js';
-import { parseRustPlusAuthToken } from './rustplus-pairing.js';
+import { parseRustPlusAuthToken, parseUint64Id } from './rustplus-pairing.js';
 
 const VERIFY_INTERVAL_MS = 30_000;
 const credentialFields = ['steamId', 'authToken', 'playerToken', 'pairedAt'];
@@ -34,33 +34,35 @@ export async function inspectRustPlusPairing(credentials, { createRelay = value 
 // A relay authenticates one Steam account. Share its observations, never its credentials,
 // with other Discord trackers of the same verified Rust team.
 export class RustPlusTeamClient extends EventEmitter {
-    constructor(getCredentials, { createRelay = value => new RustPlusClient(value), onTeam } = {}) {
+    constructor(getCredentials, { createRelay = value => new RustPlusClient(value), onTeam, onInvalidPlayer } = {}) {
         super();
         this.getCredentials = getCredentials;
         this.createRelay = createRelay;
         this.onTeam = onTeam;
+        this.onInvalidPlayer = onInvalidPlayer;
         this.sources = new Map();
         this.readers = new Map();
         this.closed = false;
         const credentials = getCredentials();
         this.serverId = credentials.relayServerId;
-        this.baseline = new Set(credentials.teamMemberIds ?? []);
+        this.followSteamId = credentials.followSteamId;
         this.team = null;
     }
 
     get connected() {
-        return !this.closed && [...this.sources.values()].some(source => this.#current(source) && source.verified && source.relay.connected);
+        return Boolean(this.primary?.verified && this.#current(this.primary) && this.primary.relay.connected);
     }
 
     get playerId() { return this.primary?.credentials.steamId; }
     get eligibleSteamIds() {
+        if (!this.connected) return [];
         return [...this.sources.values()].filter(source => source.verified && this.#current(source))
             .map(source => source.credentials.steamId);
     }
 
     #players() {
         const credentials = this.getCredentials();
-        if (this.closed || credentials?.relayServerId !== this.serverId) return [];
+        if (this.closed || credentials?.relayServerId !== this.serverId || credentials.followSteamId !== this.followSteamId) return [];
         return [...new Map(credentials.players.map(player => [player.steamId, player])).values()];
     }
 
@@ -82,47 +84,26 @@ export class RustPlusTeamClient extends EventEmitter {
         for (const [id, reader] of this.readers) if (reader === source) this.readers.delete(id);
     }
 
-    #matches(team, steamId) {
-        const ids = memberIds(team);
-        if (!team || (ids.length && !ids.includes(steamId))) return false;
-        if (!this.baseline.size) return true;
-        if (this.baseline.size === 1) return this.baseline.has(steamId) && (ids.length === 0 || ids.every(id => id === steamId));
-        // There is no stable team ID in Rust+. A sole remaining account cannot prove
-        // that an unrelated new roster belongs to the previously connected team.
-        if (!ids.some(id => id !== steamId && this.baseline.has(id))) return false;
-        const primary = this.primary;
-        if (primary && primary.credentials.steamId !== steamId && primary.verified) {
-            return ids.includes(primary.credentials.steamId) && memberIds(primary.team).includes(steamId)
-                && leaderId(team) === leaderId(primary.team);
-        }
-        return true;
-    }
-
     #acceptTeam(source, team) {
-        if (!this.#current(source) || !this.#matches(team, source.credentials.steamId)) {
-            const wasVerified = source.verified;
-            source.verified = false;
-            if (this.primary === source) this.primary = null;
-            if (wasVerified) {
-                this.onTeam?.(this.team, this.eligibleSteamIds);
-                this.emit('sourceDisconnected', source.credentials.steamId);
-            }
-            return false;
-        }
+        if (!this.#current(source)) return false;
+        const steamId = source.credentials.steamId;
+        const ids = memberIds(team);
+        if (!team || (ids.length && !ids.includes(steamId))) { source.verified = false; return false; }
+        // Report each player's own roster even when their tracker needs to split from this session.
+        this.onTeam?.(team, steamId, source.wipeTime);
+        if (!this.#current(source)) return false;
         source.team = team;
-        source.verified = true;
+        source.verified = steamId === this.followSteamId || Boolean(this.connected && source.wipeTime === this.primary.wipeTime && ids.includes(this.followSteamId)
+            && memberIds(this.team).includes(steamId) && leaderId(team) === leaderId(this.team));
         source.verifiedAt = Date.now();
-        this.primary ??= source;
-        if (this.primary === source) {
+        if (steamId === this.followSteamId) {
+            this.primary = source;
             this.team = team;
-            const ids = memberIds(team);
-            this.baseline = new Set(ids.length ? ids : [source.credentials.steamId]);
             for (const peer of this.sources.values()) {
-                if (peer !== source && !this.baseline.has(peer.credentials.steamId)) peer.verified = false;
+                if (peer !== source && (!ids.includes(peer.credentials.steamId) || leaderId(peer.team) !== leaderId(team))) peer.verified = false;
             }
-            this.onTeam?.(team, this.eligibleSteamIds);
         }
-        return true;
+        return source.verified;
     }
 
     async #source(player, force = false) {
@@ -132,17 +113,20 @@ export class RustPlusTeamClient extends EventEmitter {
             source = null;
         }
         if (!source) {
-            parseRustPlusAuthToken(player.authToken, player.steamId);
+            try { parseRustPlusAuthToken(player.authToken, player.steamId); }
+            catch (error) { this.#credentialError(player, error); throw error; }
             const credentials = { ...player, relayServerId: this.serverId };
             const relay = this.createRelay(credentials);
-            source = { credentials, relay, verified: false };
+            source = { credentials, relay, verified: false, teamRevision: 0 };
             this.sources.set(player.steamId, source);
             relay.on('broadcast', broadcast => {
-                if (!this.#current(source) || !source.verified) return;
+                if (!this.#current(source)) return;
                 if (broadcast.teamChanged?.teamInfo) {
+                    source.teamRevision++;
                     if (!this.#acceptTeam(source, broadcast.teamChanged.teamInfo)) return;
                     if (source !== this.primary) return;
                 }
+                if (!this.connected || !source.verified) return;
                 if (broadcast.teamMessage && source !== this.primary) return;
                 this.emit('broadcast', broadcast);
             });
@@ -156,20 +140,27 @@ export class RustPlusTeamClient extends EventEmitter {
         }
         if (source.connecting) return source.connecting;
         if (!force && source.verified && source.relay.connected && Date.now() - source.verifiedAt < VERIFY_INTERVAL_MS) {
-            if (!this.primary) this.#acceptTeam(source, source.team);
             return source;
         }
         source.connecting = (async () => {
             if (!source.relay.connected) await source.relay.connect();
             const { info } = await source.relay.request({ getInfo: {} });
+            source.wipeTime = info?.wipeTime;
+            const revision = source.teamRevision;
             const team = await readTeam(source.relay);
-            if (!info || !this.#acceptTeam(source, team)) throw denied();
-            source.wipeTime = info.wipeTime;
+            // A team-change broadcast can arrive while this roster request is in flight.
+            if (!info || !this.#current(source)) throw denied();
+            const verified = revision === source.teamRevision ? this.#acceptTeam(source, team) : source.verified;
+            if (!verified) throw denied();
             return source;
         })();
         try {
             return await source.connecting;
         } catch (error) {
+            if (this.#current(source)) {
+                if (error.code === 'access_denied') this.onInvalidPlayer?.(player, error.code);
+                else this.#credentialError(player, error);
+            }
             source.verified = false;
             if (this.primary === source) this.primary = null;
             throw error;
@@ -179,20 +170,18 @@ export class RustPlusTeamClient extends EventEmitter {
     }
 
     async connect() {
-        let error;
-        for (const player of this.#players()) {
-            try {
-                await this.#source(player);
-                await this.#refreshPeers(player.steamId);
-                return;
-            } catch (failure) { error = failure; }
-        }
-        throw error ?? denied();
+        const followed = this.#players().find(player => player.steamId === this.followSteamId);
+        if (!followed) throw denied();
+        await this.#source(followed);
+        await this.#refreshPeers(followed.steamId);
+    }
+
+    #credentialError(player, error) {
+        if (['invalid_token', 'invalid_playerid', 'login_required', 'relay_auth'].includes(error.code)) this.onInvalidPlayer?.(player, error.code);
     }
 
     async #refreshPeers(steamId) {
         await Promise.allSettled(this.#players().filter(player => player.steamId !== steamId).map(player => this.#source(player)));
-        if (this.team) this.onTeam?.(this.team, this.eligibleSteamIds);
     }
 
     async verifyPlayer(steamId) {
@@ -214,13 +203,28 @@ export class RustPlusTeamClient extends EventEmitter {
         for (const source of [...this.sources.values()]) this.#remove(source);
     }
 
+    async transferLeadership(target, isCurrent) {
+        const steamId = parseUint64Id(target);
+        if (!steamId) throw new RustPlusError('team', 'Choose a player from the team menu.');
+        const wipeTime = this.getCredentials()?.wipeTime;
+        const usable = source => source?.verified && source.relay.connected && this.#current(source) && (!wipeTime || source.wipeTime === wipeTime);
+        const leader = this.sources.get(leaderId(this.team));
+        const source = usable(leader) ? leader : this.primary;
+        const current = () => this.connected && usable(source) && isCurrent();
+        if (!current()) throw new RustPlusError('pairing', 'The tracker pairing changed. Open /rust edit again.');
+        // Server rules decide who may promote. Send the write once through the chosen pairing.
+        const result = await source.relay.request({ promoteToLeader: { steamId } }, { isCurrent: current });
+        if (!result?.success) throw new RustPlusError('team', 'The Rust server did not confirm the transfer. Check the team roster.');
+    }
+
     async request(data, { isCurrent, userId } = {}) {
         this.sync();
         const device = data.entityId && this.getCredentials()?.devices?.find(device => device.id === String(data.entityId));
         const reader = this.readers.get(String(data.entityId));
         const rank = player => player.userId === userId ? 0 : reader?.credentials.steamId === player.steamId ? 1
             : device?.pairedBy?.includes(player.steamId) ? 2 : this.primary?.credentials.steamId === player.steamId ? 3 : 4;
-        const players = this.#players().sort((a, b) => rank(a) - rank(b));
+        const players = this.#players().filter(player => !(data.getTeamInfo || data.getInfo) || player.steamId === this.followSteamId)
+            .sort((a, b) => rank(a) - rank(b));
         let error;
         for (const player of players) {
             let source;
@@ -230,11 +234,13 @@ export class RustPlusTeamClient extends EventEmitter {
                     && source.wipeTime !== this.getCredentials().wipeTime) {
                     throw new RustPlusError('pairing', 'The Rust server wiped before the device request.');
                 }
-                const current = () => !this.closed && this.#current(source) && source.verified
+                const current = () => this.connected && this.#current(source) && source.verified
                     && source.relay.connected && (!isCurrent || isCurrent());
                 if (!current()) throw new RustPlusError('pairing', 'The Rust team changed before the request was sent.');
+                const revision = source.teamRevision;
                 const result = await source.relay.request(data, { isCurrent: current });
                 if (!current()) throw new RustPlusError('pairing', 'The Rust team changed while the request was running.');
+                if (result.teamInfo && revision !== source.teamRevision) return { ...result, teamInfo: source.team };
                 if (result.teamInfo && !this.#acceptTeam(source, result.teamInfo)) throw denied();
                 if (data.getInfo) {
                     source.wipeTime = result.info?.wipeTime;
@@ -245,6 +251,7 @@ export class RustPlusTeamClient extends EventEmitter {
                 return result;
             } catch (failure) {
                 error = failure;
+                if (source && this.#current(source)) this.#credentialError(player, failure);
                 if (['invalid_token', 'invalid_playerid', 'relay_auth', 'offline'].includes(failure.code) && source) this.#remove(source);
                 if (failure.code === 'pairing') throw failure;
                 if (data.getEntityInfo && failure.code === 'not_found' && source

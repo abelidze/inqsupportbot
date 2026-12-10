@@ -70,11 +70,11 @@ export async function subscribeRustPlusServer(account, serverId, { fetchImpl = f
 }
 
 // The credential comes only from the isolated, user-approved Facepunch browser session.
-export async function completeRustPlusLogin(grant, previousAccount, { fetchImpl = fetch, registerPush = registerRustPlusPush } = {}) {
+export async function completeRustPlusLogin(grant, previousAccount, { fetchImpl = fetch, registerPush = registerRustPlusPush, signal } = {}) {
     const identity = parseRustPlusAuthToken(grant?.authToken, grant?.steamId ?? '');
     const same = previousAccount?.steamId === identity.steamId ? previousAccount : null;
     const account = { ...same, ...identity, deviceId: same?.deviceId || 'rustplus-' + randomUUID() };
-    return renewRustPlusLogin(account, { fetchImpl, registerPush });
+    return renewRustPlusLogin(account, { fetchImpl, registerPush, signal });
 }
 
 export function listenRustPlusPairings(account, onNotification, onError, {

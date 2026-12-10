@@ -12,8 +12,10 @@ const privateReply = { flags: discord.MessageFlags.Ephemeral, allowedMentions: n
 const command = new discord.SlashCommandBuilder()
     .setName('rust').setDescription('Connect your Rust server and manage its devices')
     .addSubcommand((sub) => sub.setName('login').setDescription('Link Steam to your Discord account for Rust+')
-        .addBooleanOption((opt) => opt.setName('reconnect').setDescription('Sign in again or switch Steam accounts')))
-    .addSubcommand((sub) => sub.setName('pair').setDescription('Add a Rust server tracker to this channel'))
+        .addBooleanOption((opt) => opt.setName('reconnect').setDescription('Sign in again or switch Steam accounts'))
+        .addBooleanOption((opt) => opt.setName('remove').setDescription('Remove your Rust+ credentials and pairings from every guild')))
+    .addSubcommand((sub) => sub.setName('pair').setDescription('Add or reconnect a Rust server tracker in this channel')
+        .addStringOption((opt) => opt.setName('tracker').setDescription('Frozen tracker to reconnect').setAutocomplete(true)))
     .addSubcommand((sub) => sub.setName('devices').setDescription('Browse devices and manage commands, favorites and notifications')
         .addStringOption((opt) => opt.setName('tracker').setDescription('Server tracker in this channel').setAutocomplete(true))
         .addStringOption((opt) => opt.setName('device').setDescription('Paired device').setAutocomplete(true)))
@@ -111,6 +113,14 @@ function plainField({ name, value }) {
 }
 
 export function widgetPayload(snapshot, embedLinks = true, inventories) {
+    if (snapshot.status === 'frozen' || snapshot.status === 'checking_team') {
+        const title = `⬛ ${clip(label(snapshot.serverName || 'Rust server'), 200)}`;
+        const description = snapshot.status === 'frozen'
+            ? `Tracker frozen. Run \`/rust pair\`, select this tracker (\`${snapshot.trackerId}\`), then choose **Pair with Server** in Rust.`
+            : 'Checking the team of this tracker’s paired player.';
+        return embedLinks ? { content: null, embeds: [{ title, description, color: 0x777b80 }], allowedMentions: noMentions }
+            : { content: `**${title}**\n${description}`, embeds: [], allowedMentions: noMentions };
+    }
     const team = snapshot.team ?? [];
     const devices = snapshot.devices ?? [];
     const fields = [];
@@ -303,7 +313,7 @@ export class RustPlusDiscordService {
         const channel = await this.#channel(guildId, channelId);
         const roles = mentionRoles ? await channel.guild.roles.fetch() : new Map();
         const current = this.rustPlus.getTracker(guildId, channelId, trackerId);
-        if (!current || !before || pairingKey(before) !== pairingKey(current)) {
+        if (!current || current.frozen || current.waitingForTeam || !before || pairingKey(before) !== pairingKey(current)) {
             throw new RustPlusError('pairing', 'The channel pairing changed before this alert could be sent.');
         }
         const device = current.devices?.find((entry) => entry.id === deviceId);
@@ -370,6 +380,13 @@ export class RustPlusDiscordService {
         const accessControl = custom.startsWith('rust-manage:');
         if (!oldLogin && !deviceControl && !widgetControl && !trackerControl && !settingsControl && !accessControl && interaction.commandName !== 'rust') return;
         try {
+            if (!custom && interaction.isChatInputCommand() && interaction.options.getSubcommand() === 'login'
+                && interaction.options.getBoolean('remove')) {
+                await interaction.deferReply({ flags: discord.MessageFlags.Ephemeral });
+                if (interaction.options.getBoolean('reconnect')) throw new RustPlusError('command', 'Choose either remove or reconnect.');
+                this.rustPlus.removeLogin(interaction.user.id);
+                return await interaction.editReply({ content: 'Your Rust+ sign-in and server pairings have been removed from all guilds.', allowedMentions: noMentions });
+            }
             this.#requireAccess(interaction, accessControl || !custom && interaction.options?.getSubcommand() === 'manage');
             if (oldLogin) {
                 await interaction.reply({ content: 'This sign-in form has expired. Run /rust login again.', ...privateReply });
@@ -392,7 +409,8 @@ export class RustPlusDiscordService {
                 const query = String(focused.value ?? '').trim().toLowerCase();
                 const trackers = this.rustPlus.listTrackers(interaction.guildId, interaction.channelId);
                 if (focused.name === 'tracker') {
-                    await interaction.respond(trackers.filter((entry) => `${entry.serverName || ''} ${entry.id}`.toLowerCase().includes(query))
+                    const repair = interaction.options.getSubcommand() === 'pair';
+                    await interaction.respond(trackers.filter((entry) => (!repair || entry.frozen) && `${entry.serverName || ''} ${entry.id}`.toLowerCase().includes(query))
                         .slice(0, 25).map((entry) => ({ name: clip(`${entry.serverName || 'Rust server'} · ${entry.id}`, 100), value: entry.id })));
                     return;
                 }
@@ -477,7 +495,9 @@ export class RustPlusDiscordService {
             }
             await this.rustPlus.waitForPush(guildId, interaction.user.id);
             this.#requireAccess(interaction);
-            await this.rustPlus.beginPair(guildId, channelId, interaction.user.id);
+            const trackerId = interaction.options.getString('tracker');
+            await this.rustPlus.beginPair(guildId, channelId, interaction.user.id, trackerId);
+            if (trackerId) return 'Choose **Rust+ → Pair with Server** on the Rust server shown on this tracker within ten minutes. Its existing message will resume.';
             return 'In Rust, open the Rust+ menu and choose **Pair with Server**. Its tracker will appear here; an existing tracker for that server will be reused. Then pair your devices in game.';
         } finally {
             this.pairing.delete(key);
@@ -520,14 +540,40 @@ export class RustPlusDiscordService {
         const menu = new discord.RoleSelectMenuBuilder().setCustomId(customId('roles'))
             .setPlaceholder('Default alert roles for this tracker').setMinValues(0).setMaxValues(25);
         if (ids.length) menu.setDefaultRoles(ids);
+        const snapshot = this.rustPlus.getSnapshot(interaction.guildId, interaction.channelId, binding.id);
+        const canPromote = snapshot?.online && snapshot.team.some(player => player.steamId);
         return { content: `**${label(binding.serverName || 'Rust server')}**\n🎮 ${label(binding.connectAddress || 'No game address set')}\n`
             + `Chat prefix: \`${label(binding.commandPrefix ?? '!')}\`\nDefault alert roles: ${ids.length ? ids.map((id) => `<@&${id}>`).join(' ') : 'None'}\n`
             + 'Linked trackers share the game address, chat prefix and command aliases. Alert roles apply only to this tracker.',
             components: [new discord.ActionRowBuilder().addComponents(menu), new discord.ActionRowBuilder().addComponents(
                 new discord.ButtonBuilder().setCustomId(customId('edit')).setLabel('Edit address and chat commands').setStyle(discord.ButtonStyle.Primary),
                 new discord.ButtonBuilder().setCustomId(customId('team')).setLabel('Team role groups').setStyle(discord.ButtonStyle.Secondary),
+                new discord.ButtonBuilder().setCustomId(customId('leader')).setLabel('Transfer leadership').setStyle(discord.ButtonStyle.Secondary)
+                    .setDisabled(!canPromote),
                 new discord.ButtonBuilder().setCustomId(customId('devices')).setLabel('Devices').setStyle(discord.ButtonStyle.Secondary),
             )], embeds: [], attachments: [], files: [] };
+    }
+
+    #leaderPicker(interaction, binding, page) {
+        const snapshot = this.rustPlus.getSnapshot(interaction.guildId, interaction.channelId, binding.id);
+        const teammates = snapshot.team.filter(player => player.steamId)
+            .sort((a, b) => a.name.localeCompare(b.name));
+        if (!teammates.length) throw new RustPlusError('team', 'The tracker has no teammates to choose from yet.');
+        const pages = Math.ceil(teammates.length / 25);
+        page = Math.min(Math.max(0, Number(page) || 0), pages - 1);
+        const id = action => settingsId(interaction.user.id, binding, action);
+        const menu = new discord.StringSelectMenuBuilder().setCustomId(id('promote')).setPlaceholder('Choose the new team leader')
+            .addOptions(teammates.slice(page * 25, (page + 1) * 25).map(player => ({
+                label: clip(player.name, 100), value: player.steamId,
+                description: player.steamId === snapshot.leaderSteamId ? 'Current leader · ' + player.steamId : player.steamId,
+            })));
+        const buttons = new discord.ActionRowBuilder();
+        if (pages > 1) buttons.addComponents(
+            new discord.ButtonBuilder().setCustomId(id('leader:' + (page - 1))).setLabel('Previous').setStyle(discord.ButtonStyle.Secondary).setDisabled(page === 0),
+            new discord.ButtonBuilder().setCustomId(id('leader:' + (page + 1))).setLabel('Next').setStyle(discord.ButtonStyle.Secondary).setDisabled(page + 1 === pages));
+        buttons.addComponents(new discord.ButtonBuilder().setCustomId(id('back')).setLabel('Back').setStyle(discord.ButtonStyle.Secondary));
+        return { content: 'Your Rust server decides whether the leadership transfer is allowed.',
+            components: [new discord.ActionRowBuilder().addComponents(menu), buttons], embeds: [], attachments: [] };
     }
 
     async #validateRoles(interaction, ids, mentions = true) {
@@ -569,6 +615,16 @@ export class RustPlusDiscordService {
         }
         let binding = this.#tracker(interaction, id, key);
         if (action === 'team') return this.#teamRoleControl(interaction, binding, key, details);
+        if (action === 'leader' || action === 'promote') {
+            await interaction.deferUpdate();
+            binding = this.#tracker(interaction, id, key);
+            if (action === 'leader') return interaction.editReply({ ...this.#leaderPicker(interaction, binding, details[0]), allowedMentions: noMentions });
+            const target = interaction.values?.[0];
+            const selected = interaction.component?.options?.find(option => option.value === target);
+            await this.rustPlus.transferLeadership(interaction.guildId, interaction.channelId, id, interaction.user.id, target);
+            return interaction.editReply({ content: `The Rust server accepted the leadership transfer to **${label(selected?.label ?? target)}**.`,
+                components: [], allowedMentions: noMentions });
+        }
         if (action === 'devices' || action === 'back') {
             await interaction.deferUpdate();
             binding = this.#tracker(interaction, id, key);
