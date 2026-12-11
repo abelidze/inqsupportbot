@@ -148,8 +148,11 @@ function directory(roles, interaction, filter, value, page = 0) {
         }
         if (!lines.length) lines.push('No memberships in this guild');
         const identity = `<@${profile.discordId}> · [${profile.steamId}](https://steamcommunity.com/profiles/${profile.steamId}/)`;
+        const review = source?.banReview;
+        const name = clean(profile.name.slice(0, 80));
+        if (review) lines.unshift(review.steamId === profile.steamId ? review.reason : `${review.reason} (previous SteamID ${review.steamId})`);
         for (let start = 0; start < lines.length; start += 5) {
-            entries.push({ name: clean(profile.name.slice(0, 80)), value: [identity, ...lines.slice(start, start + 5)].join('\n') });
+            entries.push({ name: review ? '⚠ Manual review · ' + name : name, value: [identity, ...lines.slice(start, start + 5)].join('\n') });
         }
     }
     const pages = Math.max(1, Math.ceil(entries.length / 5));
@@ -158,7 +161,7 @@ function directory(roles, interaction, filter, value, page = 0) {
     return {
         embeds: [{ title: heading, fields: entries.slice(page * 5, page * 5 + 5),
             ...(!entries.length && { description: 'No matching players.' }),
-            ...(profiles.length === 1 && { thumbnail: { url: profiles[0].avatar } }),
+            ...(profiles.length === 1 && profiles[0].avatar && { thumbnail: { url: profiles[0].avatar } }),
             footer: { text: `Self-reported Steam profiles · ${players(profiles.length)} · Page ${page + 1}/${pages}` } }],
         components: pages === 1 ? [] : [row(button(prefix + (page - 1), 'Previous').setDisabled(page === 0),
             button(prefix + (page + 1), 'Next').setDisabled(page === pages - 1))],

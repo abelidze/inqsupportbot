@@ -272,14 +272,14 @@ To change either form later, run `/steam ticket` and choose the ticket in `edit`
 
 ### Join or leave
 
-- **Join** asks for your Steam64ID or Steam Community profile link the first time. On every join, the bot checks your saved profile. You get the role if Steam confirms there’s no Rust game ban. Wait one minute between attempts.
+- **Join** asks for your Steam64ID or Steam Community profile link the first time. Each join checks for a Rust game ban. A confirmed Rust ban blocks the role. If the ban service is unavailable or Steam reports game bans without enough detail to identify Rust, the bot grants the role after Steam Community confirms the profile exists and flags the player for manual review. Wait one minute between attempts.
 - **Leave** keeps your profile for next time. If the bot gave you the role, it removes it once you've left every ticket that grants it.
 
 ### Manage the player directory
 
 | Admin command | What it does |
 | --- | --- |
-| `/steam list` | Browse this server's players privately. Filter by ticket to see current and former members, or look up a profile by exact Steam or Discord ID. |
+| `/steam list` | Browse this server's players privately. **⚠ Manual review** marks players admitted on profile evidence alone and shows the reason. A later successful role check that clears the account removes this server’s flag. Filter by ticket or look up an exact Steam or Discord ID. |
 | `/steam add discord_id:<id> steam_id:<id>` | Save or update a player's Steam profile for reuse across servers. |
 | `/steam clear` | Add `discord_id` to forget one player. Omit it to clear this server's directory after confirmation. Roles stay assigned, and profiles remembered by other servers remain available. |
 

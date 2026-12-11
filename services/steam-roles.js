@@ -1,4 +1,4 @@
-import { SteamTicketError } from '../api/steam.js';
+import { isSteamUserId, SteamLookupError, SteamTicketError } from '../api/steam.js';
 
 // User locks protect global links across guilds. Ticket locks serialize panel edits
 // with the final Discord role write, after the Steam lookup has finished.
@@ -91,10 +91,23 @@ export class SteamRoles {
         if (remaining > 0) throw new SteamTicketError(`Try again in ${Math.ceil(remaining / 1000)} seconds.`);
     }
 
-    async #checkBan(steamId) {
-        const result = await this.steam.banStatus(steamId);
-        if (result === 'banned') throw new SteamTicketError('Steam reports a Rust game ban for this account.');
-        if (result !== 'clear') throw new SteamTicketError('The Rust game-ban check was inconclusive. Please try again later.');
+    async #verify(profile, profileIsFresh = false) {
+        if (!isSteamUserId(profile.steamId)) throw new SteamTicketError('Enter a valid Steam64ID.');
+        let status;
+        let reviewReason = 'Steam reported a game ban without conclusive Rust details';
+        try {
+            status = await this.steam.banStatus(profile.steamId);
+        } catch (error) {
+            reviewReason = error instanceof SteamLookupError ? error.reason : 'Steam ban lookup failed';
+        }
+        if (status === 'banned') throw new SteamTicketError('Steam reports a Rust game ban for this account.');
+        if (status === 'clear') return null;
+        // First-time applicants already resolved the live profile during this join.
+        if (!profileIsFresh) {
+            const current = await this.steam.profile(profile.steamId);
+            if (current.steamId !== profile.steamId) throw new SteamTicketError('Steam could not confirm the linked player.');
+        }
+        return { steamId: profile.steamId, reason: reviewReason };
     }
 
     async join(guild, id, userId, input) {
@@ -105,16 +118,17 @@ export class SteamRoles {
             await inOrder(this.users, userId, async () => {
                 const ticket = this.ticket(guild.id, id);
                 if (input !== undefined) await this.#checkFormMessage(guild, ticket);
-                const profile = this.profiles.get(userId) ?? { ...await this.steam.profile(input), discordId: userId, guilds: {} };
-                await this.#checkBan(profile.steamId);
-                await inOrder(this.panels, id, () => this.#assign(guild, this.ticket(guild.id, id), profile));
+                const saved = this.profiles.get(userId);
+                const profile = saved ?? { ...await this.steam.profile(input), discordId: userId, guilds: {} };
+                const review = await this.#verify(profile, !saved);
+                await inOrder(this.panels, id, () => this.#assign(guild, this.ticket(guild.id, id), profile, review));
             });
         } finally {
             this.joining.delete(userId);
         }
     }
 
-    async #assign(guild, ticket, profile) {
+    async #assign(guild, ticket, profile, review) {
         const role = await guild.roles.fetch(ticket.roleId, { force: true });
         checkTicketRole(guild, role);
         const member = await guild.members.fetch({ user: profile.discordId, force: true });
@@ -127,6 +141,8 @@ export class SteamRoles {
         // The membership records the role actually received. A failed replacement
         // keeps the old membership, and a failed removal stays in grantedRoles.
         source.tickets[ticket.id] = role.id;
+        if (review) source.banReview = review;
+        else delete source.banReview;
         this.profiles.set(profile.discordId, profile);
         await this.#releaseUnused(member, profile, source);
     }
@@ -164,9 +180,9 @@ export class SteamRoles {
                     if (!previous) return;
                     const ticket = this.ticket(guild.id, id);
                     if (previous === ticket.roleId && !unusedRoles(source).length) return;
-                    await this.#checkBan(profile.steamId);
+                    const review = await this.#verify(profile);
                     await inOrder(this.panels, id, () => {
-                        if (this.ticket(guild.id, id).revision === ticket.revision) return this.#assign(guild, ticket, profile);
+                        if (this.ticket(guild.id, id).revision === ticket.revision) return this.#assign(guild, ticket, profile, review);
                     });
                 });
             } catch {
